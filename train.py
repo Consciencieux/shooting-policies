@@ -14,44 +14,70 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from policy import Driver, RECORD, export
+from progress import Progress, Tally, rollout_detail, run_process
 
 
 def rollout(args, dest, mode, model, seed, matches, index=0, opponent=None, items=True, players=2,
-            goal=1, difficulty=2, paired=False):
+            goal=1, difficulty=2, paired=False, on_progress=None):
     dest = dest.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
     job = dict(Mode=mode, Output=str(dest), Model=str(model or ""), Opponent=str(opponent or ""),
                Seed=seed, Matches=matches, Size=-1, Players=players, Goal=goal, Difficulty=difficulty,
                Items=items, Swap=False, Pair=paired, MaxRounds=8 if mode=="demo" else 100, HideItems=args.hide_items)
+    progress_path = Path(str(dest) + ".progress")
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp, "job.json")
         config.write_text(json.dumps(job))
-        with dest.with_suffix(".log").open("w") as log:
-            command = [args.godot, "--headless", "--fixed-fps", "60", "--path", str(args.game),
-                            "--log-file", str(Path(tmp, "godot.log")), "res://training/Rollouts.tscn", "--",
-                            str(config)]
-            for attempt in range(2):
-                try:
-                    subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=args.timeout)
-                    break
-                except subprocess.CalledProcessError:
-                    if attempt:
-                        raise
+        command = [args.godot, "--headless", "--fixed-fps", "60", "--path", str(args.game),
+                        "--log-file", str(Path(tmp, "godot.log")), "res://training/Rollouts.tscn", "--",
+                        str(config)]
+        for attempt in range(2):
+            try:
+                seen = run_process(command, dest.with_suffix(".log"), args.timeout, progress_path=progress_path,
+                                   on_progress=None if on_progress is None else lambda done, total: on_progress(done, total),
+                                   append=attempt > 0)
+                break
+            except subprocess.CalledProcessError:
+                if attempt:
+                    raise
+                if on_progress:
+                    on_progress(0, matches, "重试")
+                else:
                     print(f"Retrying headless rollout {dest}", flush=True)
+    if on_progress and (seen is None or seen < matches):
+        on_progress(matches, matches)
     results = json.loads(dest.with_suffix(".json").read_text())
     if len(results) != matches:
         raise RuntimeError(f"Incomplete rollout: {dest}")
     return dest
 
 
-def collect(args, folder, mode, policy, seed, count, history):
+def collect(args, folder, mode, policy, seed, count, history, title=None):
     # Jobs cover classic and item-enabled matches as well as variable seat counts.
+    title = title or {"demo": "示范", "dagger": "纠偏", "ppo": "采样"}[mode]
+    board = getattr(args, "board", None)
+    against = bool(history)
+    if board:
+        board.open(title, [
+            (f"part{i}", f"第 {i + 1} 组", rollout_detail(mode, i, against_history=against), count)
+            for i in range(4)
+        ])
+
     def work(i):
+        detail = rollout_detail(mode, i, against_history=against)
+        def on_progress(done, total, note=None):
+            if board:
+                board.set(f"part{i}", done, note or detail)
         rival = history[i % len(history)] if history and i % 4 == 3 else None
         return rollout(args, folder / f"part{i}", mode, policy, seed+i*count, count, i, rival,
-                       items=i%4 != 0, players=0 if i%4 == 3 else 2, difficulty=i%3 if mode=="demo" else (2,0,2,1)[i%4])
-    with ThreadPoolExecutor(args.workers) as pool:
-        paths = list(pool.map(work, range(4)))
+                       items=i%4 != 0, players=0 if i%4 == 3 else 2, difficulty=i%3 if mode=="demo" else (2,0,2,1)[i%4],
+                       on_progress=on_progress if board else None)
+    try:
+        with ThreadPoolExecutor(args.workers) as pool:
+            paths = list(pool.map(work, range(4)))
+    finally:
+        if board:
+            board.close()
     return load_samples([p.with_suffix(".bin") for p in paths])
 
 
@@ -64,45 +90,67 @@ def batches(n, size=256):
     return torch.randperm(n).split(size)
 
 
-def imitate(model, data, epochs):
+def imitate(model, data, epochs, board=None):
     x, a, _, _ = data
     opt = torch.optim.Adam(model.parameters(), lr=.002)
-    for epoch in range(epochs):
-        for ix in batches(len(x)):
-            heads = model.heads(model.features(x[ix]))
-            labels = a[ix].long()
-            loss = sum(F.cross_entropy(head, label) for head, label in zip(
-                heads, [labels//6, labels//2%3, labels%2]))
-            opt.zero_grad(); loss.backward(); opt.step()
-    print(f"Imitation: {len(x)} decisions, loss {loss.item():.3f}", flush=True)
+    steps = math.ceil(len(x) / 256)
+    if board:
+        board.open("模仿", [("fit", "监督", f"共 {epochs} 轮", epochs * steps)])
+    try:
+        for epoch in range(epochs):
+            for n, ix in enumerate(batches(len(x)), 1):
+                heads = model.heads(model.features(x[ix]))
+                labels = a[ix].long()
+                loss = sum(F.cross_entropy(head, label) for head, label in zip(
+                    heads, [labels//6, labels//2%3, labels%2]))
+                opt.zero_grad(); loss.backward(); opt.step()
+                if board:
+                    board.set("fit", epoch * steps + n, f"第 {epoch + 1}/{epochs} 轮")
+        message = f"{len(x)} 步，损失 {loss.item():.3f}"
+        if board:
+            board.set("fit", epochs * steps, message)
+        else:
+            print(f"Imitation: {len(x)} decisions, loss {loss.item():.3f}", flush=True)
+    finally:
+        if board:
+            board.close()
 
 
-def ppo(model, optimizer, data):
+def ppo(model, optimizer, data, board=None):
     x, a, reward, end = data
-    with torch.no_grad():
-        features = torch.cat([model.features(part) for part in x.split(512)])
-        value = model.value(features).squeeze(-1)
-        old = model.logits(features).log_softmax(-1).gather(1, a.long()[:,None]).ravel()
-        advantages = np.zeros(len(x), np.float32)
-        values, terminal, r = value.numpy(), end.numpy(), reward.numpy()
-        acc = next_v = 0.
-        for i in reversed(range(len(x))):
-            live = 1-terminal[i]
-            acc = r[i] + .995*next_v*live - values[i] + .995*.95*acc*live
-            advantages[i], next_v = acc, values[i]
-        adv = torch.from_numpy(advantages)
-        returns = adv+value
-        adv = (adv-adv.mean())/(adv.std()+1e-6)
-    for _ in range(3):
-        for ix in batches(len(x)):
-            h = model.features(x[ix])
-            dist = torch.distributions.Categorical(logits=model.logits(h))
-            ratio = (dist.log_prob(a[ix])-old[ix]).exp()
-            policy = -torch.minimum(ratio*adv[ix], ratio.clamp(.8,1.2)*adv[ix]).mean()
-            loss = policy + .5*F.mse_loss(model.value(h).ravel(), returns[ix]) - .004*dist.entropy().mean()
-            optimizer.zero_grad(); loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), .5)
-            optimizer.step()
+    steps = math.ceil(len(x) / 256)
+    if board:
+        board.open("更新策略", [("ppo", "策略", "估计优势", 3 * steps)])
+    try:
+        with torch.no_grad():
+            features = torch.cat([model.features(part) for part in x.split(512)])
+            value = model.value(features).squeeze(-1)
+            old = model.logits(features).log_softmax(-1).gather(1, a.long()[:,None]).ravel()
+            advantages = np.zeros(len(x), np.float32)
+            values, terminal, r = value.numpy(), end.numpy(), reward.numpy()
+            acc = next_v = 0.
+            for i in reversed(range(len(x))):
+                live = 1-terminal[i]
+                acc = r[i] + .995*next_v*live - values[i] + .995*.95*acc*live
+                advantages[i], next_v = acc, values[i]
+            adv = torch.from_numpy(advantages)
+            returns = adv+value
+            adv = (adv-adv.mean())/(adv.std()+1e-6)
+        for epoch in range(3):
+            for n, ix in enumerate(batches(len(x)), 1):
+                h = model.features(x[ix])
+                dist = torch.distributions.Categorical(logits=model.logits(h))
+                ratio = (dist.log_prob(a[ix])-old[ix]).exp()
+                policy = -torch.minimum(ratio*adv[ix], ratio.clamp(.8,1.2)*adv[ix]).mean()
+                loss = policy + .5*F.mse_loss(model.value(h).ravel(), returns[ix]) - .004*dist.entropy().mean()
+                optimizer.zero_grad(); loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), .5)
+                optimizer.step()
+                if board:
+                    board.set("ppo", epoch * steps + n, f"第 {epoch + 1}/3 轮")
+    finally:
+        if board:
+            board.close()
 
 
 def summary(rows):
@@ -113,18 +161,28 @@ def summary(rows):
                 uses=np.sum([r["uses"] for r in rows],0).tolist(), boostTicks=sum(r["boostTicks"] for r in rows))
 
 
-def evaluate(args, path, seed, pairs, folder, players=2):
+def evaluate(args, path, seed, pairs, folder, players=2, title="评估"):
     # The two games for each seed swap the learner's seat in duels.
+    board = getattr(args, "board", None)
+    detail = f"{players} 台" + ("，遮去道具" if args.hide_items else "")
+    tallies = {}
+    if board:
+        board.open(title, [("classic", "经典", detail, pairs * 2), ("items", "道具", detail, pairs * 2)])
+        tallies = {False: Tally(board, "classic", detail), True: Tally(board, "items", detail)}
     def work(job):
         items, offset = job
         dest = folder / f"{int(items)}-{offset}"
         p = rollout(args, dest, "eval", path, seed+offset, min(args.pairs_per_job,pairs-offset)*2,
-                    items=items, players=players, goal=5, paired=True)
+                    items=items, players=players, goal=5, paired=True, on_progress=tallies.get(items))
         return items, json.loads(p.with_suffix(".json").read_text())
     grouped = {False:[], True:[]}
-    with ThreadPoolExecutor(args.workers) as pool:
-        for items, rows in pool.map(work, [(i,k) for i in grouped for k in range(0,pairs,args.pairs_per_job)]):
-            grouped[items].extend(rows)
+    try:
+        with ThreadPoolExecutor(args.workers) as pool:
+            for items, rows in pool.map(work, [(i,k) for i in grouped for k in range(0,pairs,args.pairs_per_job)]):
+                grouped[items].extend(rows)
+    finally:
+        if board:
+            board.close()
     metrics = {}
     for items, rows in grouped.items():
         item = summary(rows)
@@ -133,8 +191,10 @@ def evaluate(args, path, seed, pairs, folder, players=2):
         item["paired95"] = np.quantile(bootstrap,[.025,.975]).tolist()
         metrics["items" if items else "classic"] = item
     (folder/"summary.json").write_text(json.dumps(metrics, indent=2))
-    print(folder, metrics, flush=True)
-    return min(m["wins"]/m["matches"] for m in metrics.values())
+    score = min(m["wins"]/m["matches"] for m in metrics.values())
+    parts = [f"{label} {metrics[key]['wins']}/{metrics[key]['matches']}" for key, label in (("classic", "经典"), ("items", "道具"))]
+    print(f"  {folder}  {'，'.join(parts)}，较低胜率 {score:.3f}", flush=True)
+    return score
 
 
 def default_game():
@@ -191,6 +251,9 @@ def main():
                 return
     torch.set_num_threads(2); torch.manual_seed(args.seed)
     args.game = args.game.resolve()
+    args.run=args.run.resolve(); args.run.mkdir(parents=True,exist_ok=True)
+    out=args.run
+    args.board = Progress()
     if args.prepare_game:
         if not (args.game / "training" / "Rollouts.tscn").is_file():
             parser.error(f"Tank Trouble training scene missing in {args.game}. Set --game or GAME.")
@@ -200,12 +263,16 @@ def main():
         args.godot = str(Path(editor).absolute())
         if not shutil.which("dotnet"):
             parser.error("Install the .NET 11 SDK and add dotnet to PATH.")
-        subprocess.run(["dotnet", "build", "TankGame.csproj"], cwd=args.game, check=True)
-        subprocess.run([args.godot, "--headless", "--editor", "--import"], cwd=args.game, check=True)
-    args.run=args.run.resolve(); args.run.mkdir(parents=True,exist_ok=True)
-    out=args.run
+        args.board.open("准备游戏", [("game", "游戏", "构建项目", 2)])
+        try:
+            prepare(args, ["dotnet", "build", "TankGame.csproj"], out/"prepare-build.log")
+            args.board.set("game", 1, "导入资源")
+            prepare(args, [args.godot, "--headless", "--editor", "--import"], out/"prepare-import.log")
+            args.board.set("game", 2, "完成")
+        finally:
+            args.board.close()
     if args.eval_only:
-        evaluate(args,args.eval_only.resolve(),7_000_000,args.pairs,out/"heldout",args.players)
+        evaluate(args,args.eval_only.resolve(),7_000_000,args.pairs,out/"heldout",args.players,title="只评估")
         return
     model=Driver()
     optimizer=torch.optim.Adam(model.parameters(), lr=.00018)
@@ -223,29 +290,39 @@ def main():
             export(model,warm,torch.zeros(699))
         else:
             demos=load_samples(args.demo) if args.demo else collect(args,out/"demo","demo",None,100,args.matches,[])
-            imitate(model,demos,16)
+            imitate(model,demos,16,args.board)
             export(model,warm,demos[0][0])
             corrections=collect(args,out/"dagger","dagger",warm,args.seed+20_000,args.matches,[])
             combined=tuple(torch.cat([a,b]) for a,b in zip(demos,corrections))
-            imitate(model,combined,12)
+            imitate(model,combined,12,args.board)
             export(model,warm,combined[0][0])
         torch.save(model.state_dict(),out/"warm.pt")
         torch.save(model.state_dict(),out/"best.pt")
-        history=[warm]; best=evaluate(args,warm,4_000_000,8,out/"selection-warm")
+        history=[warm]; best=evaluate(args,warm,4_000_000,8,out/"selection-warm",title="热身选模")
         shutil.copyfile(warm,out/"best.onnx")
     for iteration in range(start,args.iterations+1):
         folder=out/f"iter-{iteration:03d}"
-        data=collect(args,folder,"ppo",history[-1],args.seed+iteration*40_000,args.matches,history)
-        ppo(model,optimizer,data)
+        data=collect(args,folder,"ppo",history[-1],args.seed+iteration*40_000,args.matches,history,
+                     title=f"第 {iteration}/{args.iterations} 轮采样")
+        ppo(model,optimizer,data,args.board)
         candidate=folder/"driver.onnx"; export(model,candidate,data[0][0])
         history.append(candidate)
-        score=evaluate(args,candidate,4_000_000,8,folder/"selection")
+        score=evaluate(args,candidate,4_000_000,8,folder/"selection",title=f"第 {iteration}/{args.iterations} 轮选模")
         if score>=best:
             best=score; shutil.copyfile(candidate,out/"best.onnx")
             torch.save(model.state_dict(),out/"best.pt")
         torch.save(dict(model=model.state_dict(),optimizer=optimizer.state_dict(),iteration=iteration,
                         best=best,history=[str(p.relative_to(out)) for p in history],rng=torch.get_rng_state()),folder/"resume.pt")
-    evaluate(args,out/"best.onnx",7_000_000,args.pairs,out/"heldout")
+    evaluate(args,out/"best.onnx",7_000_000,args.pairs,out/"heldout",title="留出评估")
+
+
+def prepare(args, command, log_path):
+    try:
+        run_process(command, log_path, args.timeout, cwd=args.game)
+    except subprocess.CalledProcessError as error:
+        args.board.set("game", args.board.current("game"), "失败")
+        tail = Path(log_path).read_text(errors="replace")[-2000:]
+        raise subprocess.CalledProcessError(error.returncode, command, output=tail) from None
 
 
 if __name__ == "__main__":
