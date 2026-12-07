@@ -95,7 +95,14 @@ def selection_from(args, *, has_model):
 
 
 def published_driver(run):
-    return Path(__file__).resolve().parent / "models" / Path(run).name / "driver.onnx"
+    run = Path(run)
+    root = Path(__file__).resolve().parent / "models"
+    pointer = run / "published"
+    if pointer.is_file():
+        name = pointer.read_text(encoding="utf-8").strip()
+        if name:
+            return root / name / "driver.onnx"
+    return root / run.name / "driver.onnx"
 
 
 def model_ready(run):
@@ -141,7 +148,7 @@ def frame(selected, rows, cursor, run, has_model):
     if selected["task"] == "eval":
         lines.append(f"  评估文件  {eval_driver(run)}")
     elif has_model:
-        lines.append("  重新训练会覆盖这个目录里的热身模型、已保存轮次，以及同名的已发布车手。")
+        lines.append("  重新训练会覆盖这个目录里的热身模型和已保存轮次。已发布的车手按完成时间另存。")
     lines.append("")
     for index, key in enumerate(rows):
         mark = ">" if cursor == index else " "

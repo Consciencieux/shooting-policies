@@ -1,6 +1,7 @@
 """Collect real Godot rounds, warm-start, and iterate PPO with archived opponents."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import json
 import math
 import os
@@ -166,14 +167,25 @@ def ppo(model, optimizer, data, board=None):
             board.close()
 
 
+def model_id(root):
+    stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    if not (root / stamp).exists():
+        return stamp
+    for number in range(2, 100):
+        name = f"{stamp}_{number}"
+        if not (root / name).exists():
+            return name
+    raise FileExistsError(stamp)
+
+
 def publish(out, source):
-    """Write the selected driver into models/<run>/ after the held-out evaluation."""
+    """Write the selected driver into models/<finish time>/ after held-out evaluation."""
     source = Path(source)
     if not source.is_file():
         raise FileNotFoundError(source)
     root = Path(__file__).resolve().parent / "models"
     root.mkdir(parents=True, exist_ok=True)
-    name = out.name
+    name = model_id(root)
     destination = root / name
     with tempfile.TemporaryDirectory(dir=root) as staging:
         package = Path(staging) / name
@@ -183,19 +195,8 @@ def publish(out, source):
         if summary_path.is_file():
             shutil.copyfile(summary_path, package / "summary.json")
         _check_driver(package / "driver.onnx")
-        backup = root / f"{name}.previous"
-        if destination.exists():
-            if backup.exists():
-                shutil.rmtree(backup)
-            destination.rename(backup)
-        try:
-            package.rename(destination)
-        except OSError:
-            if backup.exists() and not destination.exists():
-                backup.rename(destination)
-            raise
-        if backup.exists():
-            shutil.rmtree(backup)
+        package.rename(destination)
+    (out / "published").write_text(name + "\n", encoding="utf-8")
     print(f"  模型  {destination / 'driver.onnx'}", flush=True)
 
 
