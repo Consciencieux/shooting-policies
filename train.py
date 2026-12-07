@@ -398,5 +398,10 @@ def prepare(args, command, log_path):
 
 
 if __name__ == "__main__":
-    main()
+    if "--curriculum" in sys.argv[1:]:
+        from curriculum import main as run_curriculum
+        launcher_flags = {"--curriculum", "--choose", "--prepare-game"}
+        run_curriculum([arg for arg in sys.argv[1:] if arg not in launcher_flags])
+    else:
+        main()
 
