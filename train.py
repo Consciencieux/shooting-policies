@@ -61,7 +61,7 @@ def rollout(args, dest, mode, model, seed, matches, index=0, opponent=None, item
 
 def collect(args, folder, mode, policy, seed, count, history, title=None):
     # Jobs cover classic and item-enabled matches as well as variable seat counts.
-    title = title or {"demo": "示范", "dagger": "纠偏", "ppo": "采样"}[mode]
+    title = title or {"demo": "采集示范对局", "dagger": "采集纠偏对局", "ppo": "采集训练对局"}[mode]
     board = getattr(args, "board", None)
     against = bool(history)
     if board:
@@ -107,7 +107,7 @@ def imitate(model, data, epochs, board=None):
     steps = math.ceil(len(x) / 256)
     loss = None
     if board:
-        board.open("模仿", [("fit", "监督", f"共 {epochs} 轮", epochs * steps)])
+        board.open("模仿预训练", [("fit", "训练批次", f"共 {epochs} 轮", epochs * steps)])
     try:
         for epoch in range(epochs):
             for n, ix in enumerate(batches(len(x)), 1):
@@ -124,7 +124,7 @@ def imitate(model, data, epochs, board=None):
         if board:
             board.set("fit", epochs * steps, message)
         else:
-            print(f"Imitation: {len(x)} decisions, loss {loss.item():.3f}", flush=True)
+            print(f"模仿预训练完成，共 {len(x)} 步，损失 {loss.item():.3f}", flush=True)
     finally:
         if board:
             board.close()
@@ -134,7 +134,7 @@ def ppo(model, optimizer, data, board=None):
     x, a, reward, end = data
     steps = math.ceil(len(x) / 256)
     if board:
-        board.open("更新策略", [("ppo", "策略", "估计优势", 3 * steps)])
+        board.open("策略更新 (PPO)", [("ppo", "训练批次", "估计优势", 3 * steps)])
     try:
         with torch.no_grad():
             features = torch.cat([model.features(part) for part in x.split(512)])
@@ -197,7 +197,7 @@ def publish(out, source):
         _check_driver(package / "driver.onnx")
         package.rename(destination)
     (out / "published").write_text(name + "\n", encoding="utf-8")
-    print(f"  模型  {destination / 'driver.onnx'}", flush=True)
+    print(f"  训练完成，模型已发布至 {destination / 'driver.onnx'}", flush=True)
 
 
 def _write_driver(source, dest, name):
@@ -230,13 +230,13 @@ def summary(rows):
                 uses=np.sum([r["uses"] for r in rows],0).tolist(), boostTicks=sum(r["boostTicks"] for r in rows))
 
 
-def evaluate(args, path, seed, pairs, folder, players=2, title="评估"):
+def evaluate(args, path, seed, pairs, folder, players=2, title="本轮效果测试"):
     # The two games for each seed swap the learner's seat in duels.
     board = getattr(args, "board", None)
-    detail = f"{players} 台" + ("，遮去道具" if args.hide_items else "")
+    detail = f"{players} 台车" + ("，隐藏道具观测" if args.hide_items else "")
     tallies = {}
     if board:
-        board.open(title, [("classic", "经典", detail, pairs * 2), ("items", "道具", detail, pairs * 2)])
+        board.open(title, [("classic", "关道具", detail, pairs * 2), ("items", "开道具", detail, pairs * 2)])
         tallies = {False: Tally(board, "classic", detail), True: Tally(board, "items", detail)}
     def work(job):
         items, offset = job
@@ -261,8 +261,8 @@ def evaluate(args, path, seed, pairs, folder, players=2, title="评估"):
         metrics["items" if items else "classic"] = item
     (folder/"summary.json").write_text(json.dumps(metrics, indent=2))
     score = min(m["wins"]/m["matches"] for m in metrics.values())
-    parts = [f"{label} {metrics[key]['wins']}/{metrics[key]['matches']}" for key, label in (("classic", "经典"), ("items", "道具"))]
-    print(f"  {folder}  {'，'.join(parts)}，较低胜率 {score:.3f}", flush=True)
+    parts = [f"{label} {metrics[key]['wins']}/{metrics[key]['matches']}" for key, label in (("classic", "关道具"), ("items", "开道具"))]
+    print(f"  {title}  {'，'.join(parts)}，较低胜率 {score:.1%}", flush=True)
     return score
 
 
@@ -332,16 +332,16 @@ def main():
         args.godot = str(Path(editor).absolute())
         if not shutil.which("dotnet"):
             parser.error("Install the .NET 11 SDK and add dotnet to PATH.")
-        args.board.open("准备游戏", [("game", "游戏", "构建项目", 2)])
+        args.board.open("准备游戏环境", [("game", "游戏", "编译游戏", 2)])
         try:
             prepare(args, ["dotnet", "build", "TankGame.csproj"], out/"prepare-build.log")
-            args.board.set("game", 1, "导入资源")
+            args.board.set("game", 1, "导入 Godot 资源")
             prepare(args, [args.godot, "--headless", "--editor", "--import"], out/"prepare-import.log")
             args.board.set("game", 2, "完成")
         finally:
             args.board.close()
     if args.eval_only:
-        evaluate(args,args.eval_only.resolve(),7_000_000,args.pairs,out/"heldout",args.players,title="只评估")
+        evaluate(args,args.eval_only.resolve(),7_000_000,args.pairs,out/"heldout",args.players,title="测试现有模型")
         return
     model=Driver()
     optimizer=torch.optim.Adam(model.parameters(), lr=.00018)
@@ -368,23 +368,25 @@ def main():
             export(model,warm,combined[0][0])
         torch.save(model.state_dict(),out/"warm.pt")
         torch.save(model.state_dict(),out/"best.pt")
-        history=[warm]; best=evaluate(args,warm,4_000_000,8,out/"selection-warm",title="热身选模")
+        history=[warm]; best=evaluate(args,warm,4_000_000,8,out/"selection-warm",title="起始模型测试")
         selected=warm
     for iteration in range(start,args.iterations+1):
+        print(f"\n── 第 {iteration}/{args.iterations} 轮训练 ──", flush=True)
         folder=out/f"iter-{iteration:03d}"
         data=collect(args,folder,"ppo",history[-1],args.seed+iteration*40_000,args.matches,history,
-                     title=f"第 {iteration}/{args.iterations} 轮采样")
+                     title="采集训练对局")
         ppo(model,optimizer,data,args.board)
         candidate=folder/"driver.onnx"; export(model,candidate,data[0][0])
         history.append(candidate)
-        score=evaluate(args,candidate,4_000_000,8,folder/"selection",title=f"第 {iteration}/{args.iterations} 轮选模")
+        score=evaluate(args,candidate,4_000_000,8,folder/"selection")
         if score>=best:
             best=score; selected=candidate
             torch.save(model.state_dict(),out/"best.pt")
+        print(f"  当前最佳 {selected.relative_to(out)}", flush=True)
         torch.save(dict(model=model.state_dict(),optimizer=optimizer.state_dict(),iteration=iteration,
                         best=best,selected=str(selected.relative_to(out)),
                         history=[str(p.relative_to(out)) for p in history],rng=torch.get_rng_state()),folder/"resume.pt")
-    evaluate(args,selected,7_000_000,args.pairs,out/"heldout",title="留出评估")
+    evaluate(args,selected,7_000_000,args.pairs,out/"heldout",title="最终测试（独立地图）")
     publish(out, selected)
 
 

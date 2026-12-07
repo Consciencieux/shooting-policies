@@ -2,45 +2,41 @@
 
 Arrow keys change the current row when both streams are terminals. A pipe falls
 back to numbered input. The rows are this project's real choices: whether to
-train or score the published driver, how many matches each of the four rollout groups
-plays, how many PPO rounds to run, and how many computers the held-out
-evaluation uses.
+train or test an existing driver, how many matches each rollout group plays,
+how many PPO rounds to run, and how the held-out evaluation is configured.
 """
 import os
 import sys
 from contextlib import contextmanager
 from pathlib import Path
 
+from progress import text_width
+
 
 PRESETS = {
     "players": ("2", "3", "4"),
     "matches": ("32", "64", "128"),
     "iterations": ("1", "5", "10"),
+    "pairs": ("16", "32", "48", "64"),
 }
 LABELS = {
-    "task": "任务",
-    "players": "评估人数",
-    "matches": "每组场数",
-    "iterations": "训练轮数",
+    "task": "要做什么",
+    "players": "测试几台车",
+    "matches": "每组打几场",
+    "iterations": "训练几轮",
+    "pairs": "测试地图数",
 }
 VALUE_LABELS = {
-    "train": "训练",
-    "eval": "只评估",
-    "2": "2 台",
-    "3": "3 台",
-    "4": "4 台",
-    "32": "32 场",
-    "64": "64 场",
-    "128": "128 场",
-    "1": "1 轮",
-    "5": "5 轮",
-    "10": "10 轮",
+    "train": "从头训练",
+    "eval": "只测试现有模型",
 }
+UNITS = {"players": "台", "matches": "场", "iterations": "轮", "pairs": "张"}
 HINTS = {
-    "task": "训练先采集示范，做模仿和纠偏，再按轮次采样、更新和选模。只评估读取已发布的 driver.onnx，不再更新权重。",
-    "players": "这一项只改变最后留出评估和只评估时的电脑数量。训练时的四组对局仍按脚本安排，不随人数改变。",
-    "matches": "示范、纠偏和每一轮 PPO 都按这个场数采样，并分成四组运行。",
-    "iterations": "PPO 做几轮。每轮结束写入 resume.pt，下次可以从已保存的轮次接着训。",
+    "task": "从头训练先采集示范和纠偏对局。只测试会读取已有模型并报告胜率。",
+    "players": "最终测试每场上阵的车手总数，包含待评估的车手。",
+    "matches": "示范、纠偏和每轮 PPO 各采集四组对局。这里设置每组的场数。",
+    "iterations": "策略更新的总轮数。每轮保存检查点，可以继续训练。",
+    "pairs": "最终测试对开关道具各使用这一数量的地图种子，每个种子打两场。两车对战会交换出生位。",
 }
 
 
@@ -59,14 +55,16 @@ def choices(key, *, has_model, current=None):
 
 def options(key, selected, *, has_model):
     values = choices(key, has_model=has_model, current=selected.get(key))
-    return [(value, VALUE_LABELS.get(value, value)) for value in values]
+    if key == "task":
+        return [(value, VALUE_LABELS[value]) for value in values]
+    return [(value, f"{value} {UNITS[key]}") for value in values]
 
 
 def rows_for(selected, *, has_model):
     order = ["task"]
     if selected["task"] == "train":
         order += ["matches", "iterations"]
-    order.append("players")
+    order += ["players", "pairs"]
     return [
         key for key in order
         if len(choices(key, has_model=has_model, current=selected.get(key))) > 1
@@ -77,7 +75,7 @@ def keep_valid(selected, *, has_model):
     allowed = choices("task", has_model=has_model)
     if selected["task"] not in allowed:
         selected["task"] = allowed[0]
-    for key in ("players", "matches", "iterations"):
+    for key in PRESETS:
         values = choices(key, has_model=has_model, current=selected[key])
         if selected[key] not in values:
             selected[key] = values[0]
@@ -90,6 +88,7 @@ def selection_from(args, *, has_model):
         "players": str(args.players),
         "matches": str(args.matches),
         "iterations": str(args.iterations),
+        "pairs": str(args.pairs),
     }
     return keep_valid(selected, has_model=has_model)
 
@@ -119,6 +118,7 @@ def eval_driver(run):
 
 def apply(args, selected):
     args.players = int(selected["players"])
+    args.pairs = int(selected["pairs"])
     if selected["task"] == "eval":
         args.eval_only = eval_driver(args.run)
         return args
@@ -144,24 +144,28 @@ def latest_resume(run, iterations):
 
 
 def frame(selected, rows, cursor, run, has_model):
-    lines = ["", "  Tank Trouble 车手训练", f"  输出目录  {run}"]
+    lines = ["", "  Tank Trouble 坦克 AI 训练", f"  输出目录  {run}"]
     if selected["task"] == "eval":
-        lines.append(f"  评估文件  {eval_driver(run)}")
+        lines.append(f"  测试模型  {eval_driver(run)}")
     elif has_model:
         lines.append("  重新训练会覆盖这个目录里的热身模型和已保存轮次。已发布的车手按完成时间另存。")
     lines.append("")
+    label_width = max((text_width(LABELS[key]) for key in rows), default=0)
     for index, key in enumerate(rows):
-        mark = ">" if cursor == index else " "
-        shown = "  ".join(
-            f"[{label}]" if value == selected[key] else label
-            for value, label in options(key, selected, has_model=has_model)
-        )
-        lines.append(f"  {mark} {LABELS[key]}  {shown}")
+        mark = f"{index + 1}." if cursor is None else "› " if cursor == index else "  "
+        shown = []
+        for number, (value, label) in enumerate(options(key, selected, has_model=has_model), 1):
+            if value == selected[key]:
+                label = f"[{label}]"
+            shown.append(f"{number}) {label}" if cursor is None else label)
+        label = LABELS[key]
+        padding = " " * (label_width - text_width(label))
+        lines.append(f"  {mark} {label}{padding}  {'  '.join(shown)}")
         if cursor is None or cursor == index:
             lines.append(f"      {HINTS[key]}")
     lines.append("")
     if cursor is not None:
-        lines.append("  ↑↓ 换行    ←→ 换选项    Enter 开始    Esc 取消")
+        lines.append("  ↑↓ 切换设置项    ←→ 调整选项    Enter 开始    Esc/q 退出")
     lines.append("")
     return "\n".join(lines)
 
