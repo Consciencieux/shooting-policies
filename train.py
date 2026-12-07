@@ -11,6 +11,7 @@ from typing import cast
 import subprocess
 import sys
 import tempfile
+from time import monotonic
 
 import numpy as np
 import torch
@@ -20,7 +21,7 @@ from progress import Progress, Tally, rollout_detail, run_process
 
 
 def rollout(args, dest, mode, model, seed, matches, index=0, opponent=None, items=True, players=2,
-            goal=1, difficulty=2, paired=False, on_progress=None):
+            goal=1, difficulty=2, paired=False, on_progress=None, on_retry=None):
     dest = dest.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
     job = dict(Mode=mode, Output=str(dest), Model=str(model or ""), Opponent=str(opponent or ""),
@@ -49,8 +50,11 @@ def rollout(args, dest, mode, model, seed, matches, index=0, opponent=None, item
                     raise
                 if on_progress:
                     on_progress(0, matches, "重试")
+                message = f"{dest.name} 采样异常，正在进行第 {attempt + 2} 次采样"
+                if on_retry:
+                    on_retry(message)
                 else:
-                    print(f"Retrying headless rollout {dest}", flush=True)
+                    print(message, flush=True)
     if on_progress and (seen is None or seen < matches):
         on_progress(matches, matches)
     results = json.loads(dest.with_suffix(".json").read_text())
@@ -78,7 +82,7 @@ def collect(args, folder, mode, policy, seed, count, history, title=None):
         rival = history[i % len(history)] if history and i % 4 == 3 else None
         return rollout(args, folder / f"part{i}", mode, policy, seed+i*count, count, i, rival,
                        items=i%4 != 0, players=0 if i%4 == 3 else 2, difficulty=i%3 if mode=="demo" else (2,0,2,1)[i%4],
-                       on_progress=on_progress if board else None)
+                       on_progress=on_progress if board else None, on_retry=board.log if board else None)
     paths = []
     try:
         with ThreadPoolExecutor(args.workers) as pool:
@@ -102,37 +106,38 @@ def batches(n, size=256):
 
 
 def imitate(model, data, epochs, board=None):
+    started = monotonic()
     x, a, _, _ = data
+    if not len(x) or epochs < 1:
+        raise RuntimeError("Imitation received no decisions")
     opt = torch.optim.Adam(model.parameters(), lr=.002)
     steps = math.ceil(len(x) / 256)
-    loss = None
     if board:
         board.open("模仿预训练", [("fit", "训练批次", f"共 {epochs} 轮", epochs * steps)])
     try:
         for epoch in range(epochs):
+            epoch_loss = 0.
             for n, ix in enumerate(batches(len(x)), 1):
                 heads = model.heads(model.features(x[ix]))
                 labels = a[ix].long()
                 loss = torch.stack([F.cross_entropy(head, label) for head, label in zip(
                     heads, (labels // 6, labels // 2 % 3, labels % 2))]).sum()
                 opt.zero_grad(); loss.backward(); opt.step()
+                epoch_loss += float(loss.detach())
                 if board:
                     board.set("fit", epoch * steps + n, f"第 {epoch + 1}/{epochs} 轮")
-        if loss is None:
-            raise RuntimeError("Imitation received no decisions")
-        message = f"{len(x)} 步，损失 {loss.item():.3f}"
-        if board:
-            board.set("fit", epochs * steps, message)
-        else:
-            print(f"模仿预训练完成，共 {len(x)} 步，损失 {loss.item():.3f}", flush=True)
     finally:
         if board:
             board.close()
+    print(f"模仿预训练完成，共 {len(x)} 步，末轮平均损失 {epoch_loss / steps:.4f}，"
+          f"耗时 {monotonic() - started:.1f} 秒", flush=True)
 
 
 def ppo(model, optimizer, data, board=None):
+    started = monotonic()
     x, a, reward, end = data
     steps = math.ceil(len(x) / 256)
+    total_loss = 0.
     if board:
         board.open("策略更新 (PPO)", [("ppo", "训练批次", "估计优势", 3 * steps)])
     try:
@@ -160,11 +165,14 @@ def ppo(model, optimizer, data, board=None):
                 optimizer.zero_grad(); loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), .5)
                 optimizer.step()
+                total_loss += float(loss.detach())
                 if board:
                     board.set("ppo", epoch * steps + n, f"第 {epoch + 1}/3 轮")
     finally:
         if board:
             board.close()
+    print(f"策略更新完成，共 {3 * steps} 批次，平均损失 {total_loss / (3 * steps):.4f}，"
+          f"耗时 {monotonic() - started:.1f} 秒", flush=True)
 
 
 def model_id(root):
@@ -234,15 +242,15 @@ def evaluate(args, path, seed, pairs, folder, players=2, title="本轮效果测�
     # The two games for each seed swap the learner's seat in duels.
     board = getattr(args, "board", None)
     detail = f"{players} 台车" + ("，隐藏道具观测" if args.hide_items else "")
-    tallies = {}
     if board:
         board.open(title, [("classic", "关道具", detail, pairs * 2), ("items", "开道具", detail, pairs * 2)])
-        tallies = {False: Tally(board, "classic", detail), True: Tally(board, "items", detail)}
     def work(job):
         items, offset = job
         dest = folder / f"{int(items)}-{offset}"
+        on_progress = Tally(board, "items" if items else "classic", detail) if board else None
         p = rollout(args, dest, "eval", path, seed+offset, min(args.pairs_per_job,pairs-offset)*2,
-                    items=items, players=players, goal=5, paired=True, on_progress=tallies.get(items))
+                    items=items, players=players, goal=5, paired=True, on_progress=on_progress,
+                    on_retry=board.log if board else None)
         return items, json.loads(p.with_suffix(".json").read_text())
     grouped = {False:[], True:[]}
     try:
@@ -371,6 +379,7 @@ def main():
         history=[warm]; best=evaluate(args,warm,4_000_000,8,out/"selection-warm",title="起始模型测试")
         selected=warm
     for iteration in range(start,args.iterations+1):
+        started = monotonic()
         print(f"\n── 第 {iteration}/{args.iterations} 轮训练 ──", flush=True)
         folder=out/f"iter-{iteration:03d}"
         data=collect(args,folder,"ppo",history[-1],args.seed+iteration*40_000,args.matches,history,
@@ -382,7 +391,7 @@ def main():
         if score>=best:
             best=score; selected=candidate
             torch.save(model.state_dict(),out/"best.pt")
-        print(f"  当前最佳 {selected.relative_to(out)}", flush=True)
+        print(f"  当前最佳 {selected.relative_to(out)}，本轮耗时 {monotonic() - started:.1f} 秒", flush=True)
         torch.save(dict(model=model.state_dict(),optimizer=optimizer.state_dict(),iteration=iteration,
                         best=best,selected=str(selected.relative_to(out)),
                         history=[str(p.relative_to(out)) for p in history],rng=torch.get_rng_state()),folder/"resume.pt")
