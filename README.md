@@ -1,1 +1,50 @@
-# shooting-policies
+# Tank Trouble 神经网络车手
+
+训练得到的车手保存在运行目录的 `best.onnx`。在 Tank Trouble 开局页把一个位置设为「电脑」，难度选「AI」，再点「导入 ONNX」选择该文件，即可与它对局。
+
+## 训练
+
+准备好 Tank Trouble 源码、.NET 11 SDK 和 Godot 4.7.2 .NET 编辑器。在本仓库运行对应平台的脚本即可开始训练。
+
+```sh
+./train.sh
+```
+
+```cmd
+train.cmd
+```
+
+脚本优先使用 uv，按 `uv.lock` 准备 Python 3.12 和依赖，再构建游戏、导入资源并启动训练。没有安装 uv 时，脚本用本机 Python 3.12 创建虚拟环境，通过 pip 安装依赖。默认输出到 `runs/pilot/`。
+
+脚本会寻找同级的 `Tank-Trouble`，也支持训练仓库在 `Documents/Research/`、游戏在 `Documents/Development/` 的布局。其他位置可直接传 `--game` 和 `--godot`，也可以设置环境变量 `GAME` 和 `GODOT`。例如：
+
+```cmd
+train.cmd --game "D:\Games\Tank-Trouble" --godot "D:\Godot\Godot_mono_console.exe" --run runs/next
+```
+
+直接用 uv 启动同样的训练可执行 `uv run --locked python train.py --prepare-game --pairs 48`。下列示例中的训练参数也可以传给两个脚本。
+
+1. 四组各 64 场示范覆盖三种地图尺寸、道具开关、不同难度和人数。示范车手演示走迷宫、倒车避弹、驶向道具和开火。网络先用这些动作做监督学习。
+2. 用网络开车，记录它实际开到的位置，让示范车手给这些局面标注动作，再训练一次。训练器保留这个模型作为第一个候选。
+3. 每轮 PPO 用当前策略采样按键，对阵规则电脑和历史模型。每回合胜、负、平的奖励分别为 +1、−1、0。用 GAE 估计优势，以裁剪策略更新和价值损失训练网络。
+4. 在独立的选模种子上打先到五分的比赛，以经典和道具两种模式中较低的胜率选择模型。最后在另一组留出种子上交换座位复测。可导入游戏的是 `runs/pilot/best.onnx`，每轮候选保存在对应的 `iter-*/driver.onnx`。
+
+中断后，在相同的运行目录恢复训练，例如 `./train.sh --run runs/pilot --resume runs/pilot/iter-003/resume.pt`。单独评估使用 `./train.sh --run runs/eval --eval-only runs/pilot/best.onnx`。Windows 将 `./train.sh` 换成 `train.cmd`。可增加 `--players 3` 或 `--players 4` 对阵多台困难电脑。双人评估交换两个出生位置。加 `--hide-items` 会在模型输入里遮去地面道具，场内仍按原规则生成和拾取道具。
+
+## 自定义 ONNX
+
+使用单文件 CPU ONNX，建议采用本项目导出的 opset 17，最大 16 MiB。输入名 `board`，float32 形状为 `[1,699]`；输出名 `actions`，float32 形状为 `[1,18]`。批次维也可声明为动态。自定义 metadata 的 `contract` 设为 `tank-trouble.board699.actions18`，可选的 `name` 会显示在开局页。
+
+| 输入区间（左闭右开） | 内容 |
+| --- | --- |
+| 0–40 | 自身速度、冷却、在场弹数、时间、持有道具，最近对手和道具的方位、可见性与路径，来弹、激光预览和移动空间 |
+| 40–70 | 最多三辆对手车，每辆十项 |
+| 70–190 | 最多二十颗场上炮弹，每颗六项 |
+| 190–204 | 最多两件地面道具，每件七项 |
+| 204–699 | 五层 9×11 迷宫，依次编码有效格和右、下、左、上出口 |
+
+精确的顺序、方向、归一化与填充值由游戏 `src/policy/BoardObservation.cs` 定义。训练和正式游戏调用同一个编码器。游戏每四个物理帧取最大分数动作，油门和转向维持四帧，发射只在第一帧按下。动作编号为 `((油门 + 1) * 3 + 转向 + 1) * 2 + 发射`。油门依次为后退、松开、前进；转向依次为左、不转、右；发射取 0 或 1。拾取靠碰撞，散射和激光用同一个发射键，护盾和加速按游戏规则生效。
+
+训练器可在单机离线比赛，部署游戏只需要 ONNX 文件。每个运行目录中的 `best.pt` 和 `best.onnx` 对应同一代车手。以训练好的权重开始新一轮 PPO，可用 `./train.sh --run runs/next --init runs/pilot/best.pt --seed 1103`。
+
+本仓库的 `models/` 用于存放本机权重和评估记录，Git 会忽略该目录。从头训练即可生成自己的模型。
