@@ -18,6 +18,22 @@ Windows 上将 `./train.sh` 换成 `train.cmd`。通过 `--game` 和 `--godot` �
 
 `--combat-rounds` 和 `--item-rounds` 分别设置两阶段的 PPO 轮数。已有第一阶段候选时，可用 `--resume-combat` 指向它的 `driver.onnx`，并在同目录放好对应的 `driver.pt`。`--baseline` 接受旧 ONNX，按相同种子复测。发布位置记录在运行目录的 `published`，导入游戏使用对应 `models/` 子目录里的 `driver.onnx`。
 
+## 继续练固定守点对手
+
+从已发布车手的 `driver.pt` 继续训练。专项对手原地转向，有直射机会时才开火。车手用当前可见的墙和坦克估算反弹弹路，神经策略和弹路评分合在同一个 ONNX 中。模型每个物理决策仍然只选择前进、后退、转向和发射。
+
+```sh
+uv run --locked python guard_finetune.py --weights models/原模型目录/driver.pt --run runs/guard-tuning --rounds 4
+```
+
+候选从 `runs/guard-tuning/selection.json` 查找。使用未参与采样或选模的种子运行正式复测，两个模式都过半时才发布。
+
+```sh
+uv run --locked python guard_finetune.py --finalize runs/guard-tuning/候选目录/driver.onnx --run runs/guard-final --test-seed 13100000 --test-pairs 32
+```
+
+`--previous-onnx` 可以让旧车手在相同地图和出生位上对照复测。Godot 采样如果在退出时发生原生异常，训练器会核对比分、出生位和样本记录。完整批次可以继续用，缺少数据的批次自动重跑。
+
 ## 训练
 
 准备好 Tank Trouble 源码、.NET 11 SDK 和 Godot 4.7.2 .NET 编辑器。在本仓库运行对应平台的脚本即可开始训练。

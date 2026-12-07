@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 
@@ -71,17 +72,44 @@ def rollout(args, dest, scenario, mode, seed, count, model=None, goal=1, pairs=F
     config.write_text(json.dumps(job))
     command = [args.godot, "--headless", "--fixed-fps", "60", "--path", str(args.staged),
                "--log-file", str(dest.with_suffix(".engine.log")), "res://training/CurriculumRollouts.tscn", "--", str(config)]
-    for attempt in range(2):
+    output=dest.with_suffix(".json")
+    samples=dest.with_suffix(".bin")
+    for attempt in range(3):
+        for file in (output,samples,dest.with_suffix(".progress")):
+            file.unlink(missing_ok=True)
         try:
             with dest.with_suffix(".log").open("w" if not attempt else "a") as log:
                 subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=args.timeout)
-            break
-        except subprocess.CalledProcessError:
-            if attempt:
+            return completed_rollout(output,samples,mode,job)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            if getattr(error,"returncode",None)==-signal.SIGABRT or isinstance(error,subprocess.TimeoutExpired):
+                try:
+                    rows=completed_rollout(output,samples,mode,job)
+                except (OSError,ValueError):
+                    pass
+                else:
+                    print(f"{dest.name}: 已核对完整结果，保留 Godot 退出异常前写完的数据",flush=True)
+                    return rows
+            if attempt==2:
                 raise
-    rows = json.loads(dest.with_suffix(".json").read_text())
-    if len(rows) != count:
-        raise RuntimeError(f"{dest}: {len(rows)} of {count} matches")
+            print(f"{dest.name}: Godot 未完成采样，重试 {attempt+1}/2",flush=True)
+
+
+def completed_rollout(output,samples,mode,job):
+    rows=json.loads(output.read_text())
+    if len(rows)!=job["Matches"] or any(
+        row.get("seed")!=job["Seed"]+(i//2 if job["Pair"] else i) or row.get("seat")!=i%2
+        for i,row in enumerate(rows)
+    ):
+        raise ValueError(f"{output}: incomplete or mismatched matches")
+    if mode!="eval":
+        size=samples.stat().st_size
+        if size==0 or size%RECORD.itemsize:
+            raise ValueError(f"{samples}: incomplete sample records")
+        records=np.memmap(samples,dtype=RECORD,mode="r")
+        expected=sum(row["wins"]+row["losses"]+row["draws"] for row in rows)
+        if records["end"][-1]!=1 or np.count_nonzero(records["end"])!=expected:
+            raise ValueError(f"{samples}: incomplete round endings")
     return rows
 
 

@@ -264,7 +264,18 @@ public partial class CurriculumRollouts : Node
         File.WriteAllText(job.Output + ".progress", $"{number}/{job.Matches}");
         if (number < job.Matches) { Setup(); return; }
         samples?.Dispose(); samples = null;
-        File.WriteAllText(job.Output + ".json", JsonSerializer.Serialize(results));
+        string resultPath = job.Output + ".json";
+        File.WriteAllText(resultPath + ".tmp", JsonSerializer.Serialize(results));
+        File.Move(resultPath + ".tmp", resultPath, true);
+        Finish();
+    }
+    private async void Finish()
+    {
+        // Let deferred scene frees finish before shutting down the native engine.
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        learner?.Dispose(); learner = null;
+        opponent?.Dispose(); opponent = null;
         GetTree().Quit();
     }
     private void Fail(Exception error) { GD.PushError(error.ToString()); GetTree().Quit(1); }
