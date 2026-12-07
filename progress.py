@@ -207,10 +207,13 @@ def run_process(command, log_path, timeout, *, cwd=None, progress_path=None, on_
         proc = subprocess.Popen(
             command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
         )
+        output = proc.stdout
+        if output is None:
+            raise RuntimeError(f"Process has no stdout pipe: {command}")
 
         def drain():
             try:
-                for line in proc.stdout:
+                for line in output:
                     log.write(line)
                 log.flush()
             except (OSError, ValueError):
@@ -235,12 +238,12 @@ def run_process(command, log_path, timeout, *, cwd=None, progress_path=None, on_
                 proc.kill()
                 proc.wait()
             reader.join(timeout=2)
-            if proc.stdout:
-                proc.stdout.close()
+            output.close()
             reader.join(timeout=1)
             if progress_path:
                 progress_path.unlink(missing_ok=True)
                 Path(str(progress_path) + ".tmp").unlink(missing_ok=True)
-    if proc.returncode:
-        raise subprocess.CalledProcessError(proc.returncode, command)
+    code = proc.returncode
+    if isinstance(code, int) and code != 0:
+        raise subprocess.CalledProcessError(code, command)
     return seen

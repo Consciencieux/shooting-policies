@@ -31,11 +31,16 @@ def rollout(args, dest, mode, model, seed, matches, index=0, opponent=None, item
         command = [args.godot, "--headless", "--fixed-fps", "60", "--path", str(args.game),
                         "--log-file", str(Path(tmp, "godot.log")), "res://training/Rollouts.tscn", "--",
                         str(config)]
+        seen = None
         for attempt in range(2):
+            if on_progress is None:
+                report = None
+            else:
+                callback = on_progress
+                report = lambda done, total, callback=callback: callback(done, total)
             try:
                 seen = run_process(command, dest.with_suffix(".log"), args.timeout, progress_path=progress_path,
-                                   on_progress=None if on_progress is None else lambda done, total: on_progress(done, total),
-                                   append=attempt > 0)
+                                   on_progress=report, append=attempt > 0)
                 break
             except subprocess.CalledProcessError:
                 if attempt:
@@ -72,6 +77,7 @@ def collect(args, folder, mode, policy, seed, count, history, title=None):
         return rollout(args, folder / f"part{i}", mode, policy, seed+i*count, count, i, rival,
                        items=i%4 != 0, players=0 if i%4 == 3 else 2, difficulty=i%3 if mode=="demo" else (2,0,2,1)[i%4],
                        on_progress=on_progress if board else None)
+    paths = []
     try:
         with ThreadPoolExecutor(args.workers) as pool:
             paths = list(pool.map(work, range(4)))
@@ -83,7 +89,10 @@ def collect(args, folder, mode, policy, seed, count, history, title=None):
 
 def load_samples(paths):
     data = np.concatenate([np.fromfile(p, dtype=RECORD) for p in paths])
-    return tuple(torch.from_numpy(data[k].copy()) for k in RECORD.names)
+    names = RECORD.names
+    if names is None:
+        raise RuntimeError("Sample record has no fields")
+    return tuple(torch.from_numpy(data[k].copy()) for k in names)
 
 
 def batches(n, size=256):
@@ -94,6 +103,7 @@ def imitate(model, data, epochs, board=None):
     x, a, _, _ = data
     opt = torch.optim.Adam(model.parameters(), lr=.002)
     steps = math.ceil(len(x) / 256)
+    loss = None
     if board:
         board.open("模仿", [("fit", "监督", f"共 {epochs} 轮", epochs * steps)])
     try:
@@ -101,11 +111,13 @@ def imitate(model, data, epochs, board=None):
             for n, ix in enumerate(batches(len(x)), 1):
                 heads = model.heads(model.features(x[ix]))
                 labels = a[ix].long()
-                loss = sum(F.cross_entropy(head, label) for head, label in zip(
-                    heads, [labels//6, labels//2%3, labels%2]))
+                loss = torch.stack([F.cross_entropy(head, label) for head, label in zip(
+                    heads, (labels // 6, labels // 2 % 3, labels % 2))]).sum()
                 opt.zero_grad(); loss.backward(); opt.step()
                 if board:
                     board.set("fit", epoch * steps + n, f"第 {epoch + 1}/{epochs} 轮")
+        if loss is None:
+            raise RuntimeError("Imitation received no decisions")
         message = f"{len(x)} 步，损失 {loss.item():.3f}"
         if board:
             board.set("fit", epochs * steps, message)

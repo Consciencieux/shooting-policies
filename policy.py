@@ -1,4 +1,6 @@
 """Policy and critic for Tank Trouble's fixed-size board contract."""
+from typing import cast
+
 import numpy as np
 import torch
 from torch import nn
@@ -58,6 +60,6 @@ def export(model, path, sample):
     opts.intra_op_num_threads = opts.inter_op_num_threads = 1
     session = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
     with torch.no_grad():
-        np.testing.assert_allclose(session.run(None, {"board": sample.numpy()})[0],
-                                   model(sample).numpy(), atol=2e-5, rtol=2e-5)
+        predicted = cast(np.ndarray, session.run(None, {"board": sample.numpy()})[0])
+        np.testing.assert_allclose(predicted, model(sample).numpy(), atol=2e-5, rtol=2e-5)
 
