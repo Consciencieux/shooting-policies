@@ -53,7 +53,7 @@ train.cmd --game "D:\Games\Tank-Trouble" --godot "D:\Godot\Godot_mono_console.ex
 
 训练时终端按阶段刷新进度，包括准备游戏、四组对局、模仿、策略更新、选模和留出评估。每一组对局的计数来自游戏写下的 `Output.progress`，内容是已完成场数和总场数。评估的完整统计仍写在对应目录的 `summary.json`。游戏侧还没有这行输出时，该组进度会在进程结束时一次跳满；带 `--prepare-game` 重新编译后，进度会随每一场前进。
 
-中断后，在相同的运行目录恢复训练，例如 `./train.sh --run runs/pilot --resume runs/pilot/iter-003/resume.pt`。单独评估使用 `./train.sh --run runs/eval --eval-only models/2026-12-07_141324/driver.onnx`，把路径换成运行目录 `published` 文件里记录的那一次。Windows 将 `./train.sh` 换成 `train.cmd`。可增加 `--players 3` 或 `--players 4` 对阵多台困难电脑。双人评估交换两个出生位置。加 `--hide-items` 会在模型输入里遮去地面道具，场内仍按原规则生成和拾取道具。
+中断后，在相同的运行目录恢复训练，例如 `./train.sh --run runs/pilot --resume runs/pilot/iter-003/resume.pt`。单独评估使用 `./train.sh --run runs/eval --eval-only models/2026-12-07_14-13-24/driver.onnx`，把路径换成运行目录 `published` 文件里记录的那一次。Windows 将 `./train.sh` 换成 `train.cmd`。可增加 `--players 3` 或 `--players 4` 对阵多台困难电脑。双人评估交换两个出生位置。加 `--hide-items` 会在模型输入里遮去地面道具，场内仍按原规则生成和拾取道具。
 
 ## 自定义 ONNX
 
@@ -71,4 +71,4 @@ train.cmd --game "D:\Games\Tank-Trouble" --godot "D:\Godot\Godot_mono_console.ex
 
 训练器可在单机离线比赛，部署游戏只需要 ONNX 文件。以当前选中的权重开始新一轮 PPO，可用 `./train.sh --run runs/next --init runs/pilot/best.pt --seed 1103`。
 
-留出评估结束后，选中的车手写入 `models/<完成时间>/driver.onnx`。目录名形如 `2026-12-07_141324`，同一秒内再次完成会加 `_2`。同目录的 `summary.json` 是这次留出评估的结果。运行目录里的 `published` 记录这次编号。写入时先放在临时目录，核对合约和输出形状后再换入。已有的发布目录不会被覆盖。Git 忽略 `models/`。开局页显示的名称就是这个时间编号。
+留出评估结束后，选中的车手写入 `models/<完成时间>/driver.onnx`。目录名形如 `2026-12-07_14-13-24`，时、分、秒都分开写。同一秒内再次完成会加 `_2`。同目录的 `summary.json` 是这次留出评估的结果。运行目录里的 `published` 记录这次编号。写入时先放在临时目录，核对合约和输出形状后再换入。已有的发布目录不会被覆盖。Git 忽略 `models/`。开局页显示的名称就是这个时间编号。

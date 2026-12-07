@@ -168,7 +168,7 @@ def ppo(model, optimizer, data, board=None):
 
 
 def model_id(root):
-    stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     if not (root / stamp).exists():
         return stamp
     for number in range(2, 100):
