@@ -2,7 +2,7 @@
 
 Arrow keys change the current row when both streams are terminals. A pipe falls
 back to numbered input. The rows are this project's real choices: whether to
-train or score best.onnx, how many matches each of the four rollout groups
+train or score the published driver, how many matches each of the four rollout groups
 plays, how many PPO rounds to run, and how many computers the held-out
 evaluation uses.
 """
@@ -37,7 +37,7 @@ VALUE_LABELS = {
     "10": "10 轮",
 }
 HINTS = {
-    "task": "训练先采集示范，做模仿和纠偏，再按轮次采样、更新和选模。只评估读取这个目录里的 best.onnx，不再更新权重。",
+    "task": "训练先采集示范，做模仿和纠偏，再按轮次采样、更新和选模。只评估读取已发布的 driver.onnx，不再更新权重。",
     "players": "这一项只改变最后留出评估和只评估时的电脑数量。训练时的四组对局仍按脚本安排，不随人数改变。",
     "matches": "示范、纠偏和每一轮 PPO 都按这个场数采样，并分成四组运行。",
     "iterations": "PPO 做几轮。每轮结束写入 resume.pt，下次可以从已保存的轮次接着训。",
@@ -94,10 +94,26 @@ def selection_from(args, *, has_model):
     return keep_valid(selected, has_model=has_model)
 
 
+def published_driver(run):
+    return Path(__file__).resolve().parent / "models" / Path(run).name / "driver.onnx"
+
+
+def model_ready(run):
+    run = Path(run)
+    return published_driver(run).is_file() or (run / "warm.onnx").is_file()
+
+
+def eval_driver(run):
+    published = published_driver(run)
+    if published.is_file():
+        return published
+    return Path(run) / "warm.onnx"
+
+
 def apply(args, selected):
     args.players = int(selected["players"])
     if selected["task"] == "eval":
-        args.eval_only = args.run / "best.onnx"
+        args.eval_only = eval_driver(args.run)
         return args
     args.matches = int(selected["matches"])
     args.iterations = int(selected["iterations"])
@@ -123,9 +139,9 @@ def latest_resume(run, iterations):
 def frame(selected, rows, cursor, run, has_model):
     lines = ["", "  Tank Trouble 车手训练", f"  输出目录  {run}"]
     if selected["task"] == "eval":
-        lines.append(f"  评估文件  {Path(run) / 'best.onnx'}")
+        lines.append(f"  评估文件  {eval_driver(run)}")
     elif has_model:
-        lines.append("  重新训练会覆盖这个目录里的 best.onnx 和热身模型。")
+        lines.append("  重新训练会覆盖这个目录里的热身模型、已保存轮次，以及同名的已发布车手。")
     lines.append("")
     for index, key in enumerate(rows):
         mark = ">" if cursor == index else " "
@@ -150,7 +166,7 @@ def resume_text(run, pending, iterations):
         "  这个目录还有未完成的训练",
         f"  目录  {run}",
         f"  进度  第 {done} 轮已保存，设定共 {iterations} 轮",
-        "  重新开始会覆盖这个目录里的热身模型和 best.onnx。",
+        "  重新开始会覆盖这个目录里的热身模型和已保存轮次。",
         "",
     ])
 
@@ -355,7 +371,7 @@ def ask_resume(run, pending, iterations):
 def choose(args, *, ask=ask_resume, panel=run_panel, settings=True):
     if args.resume or args.eval_only or args.init or args.demo:
         return args
-    has_model = (args.run / "best.onnx").is_file()
+    has_model = model_ready(args.run)
     pending = latest_resume(args.run, args.iterations)
     if pending is not None:
         decision = ask(args.run, pending, args.iterations)

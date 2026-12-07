@@ -1,6 +1,6 @@
 # Tank Trouble 神经网络车手
 
-训练得到的车手保存在运行目录的 `best.onnx`。在 Tank Trouble 开局页把一个位置设为「电脑」，难度选「AI」，再点「导入 ONNX」选择该文件，即可与它对局。
+训练得到的车手写在 `models/<运行目录名>/driver.onnx`。在 Tank Trouble 开局页把一个位置设为「电脑」，难度选「AI」，再点「导入 ONNX」选择该文件，即可与它对局。
 
 ## 训练
 
@@ -33,11 +33,11 @@ train.cmd --game "D:\Games\Tank-Trouble" --godot "D:\Godot\Godot_mono_console.ex
 1. 四组各 64 场示范覆盖三种地图尺寸、道具开关、不同难度和人数。示范车手演示走迷宫、倒车避弹、驶向道具和开火。网络先用这些动作做监督学习。
 2. 用网络开车，记录它实际开到的位置，让示范车手给这些局面标注动作，再训练一次。训练器保留这个模型作为第一个候选。
 3. 每轮 PPO 用当前策略采样按键，对阵规则电脑和历史模型。每回合胜、负、平的奖励分别为 +1、−1、0。用 GAE 估计优势，以裁剪策略更新和价值损失训练网络。
-4. 在独立的选模种子上打先到五分的比赛，以经典和道具两种模式中较低的胜率选择模型。最后在另一组留出种子上交换座位复测。可导入游戏的是 `runs/pilot/best.onnx`，每轮候选保存在对应的 `iter-*/driver.onnx`。
+4. 在独立的选模种子上打先到五分的比赛，以经典和道具两种模式中较低的胜率选择模型。最后在另一组留出种子上交换座位复测。可导入游戏的是 `models/pilot/driver.onnx`，每轮候选保存在对应的 `iter-*/driver.onnx`。
 
 训练时终端按阶段刷新进度，包括准备游戏、四组对局、模仿、策略更新、选模和留出评估。每一组对局的计数来自游戏写下的 `Output.progress`，内容是已完成场数和总场数。评估的完整统计仍写在对应目录的 `summary.json`。游戏侧还没有这行输出时，该组进度会在进程结束时一次跳满；带 `--prepare-game` 重新编译后，进度会随每一场前进。
 
-中断后，在相同的运行目录恢复训练，例如 `./train.sh --run runs/pilot --resume runs/pilot/iter-003/resume.pt`。单独评估使用 `./train.sh --run runs/eval --eval-only runs/pilot/best.onnx`。Windows 将 `./train.sh` 换成 `train.cmd`。可增加 `--players 3` 或 `--players 4` 对阵多台困难电脑。双人评估交换两个出生位置。加 `--hide-items` 会在模型输入里遮去地面道具，场内仍按原规则生成和拾取道具。
+中断后，在相同的运行目录恢复训练，例如 `./train.sh --run runs/pilot --resume runs/pilot/iter-003/resume.pt`。单独评估使用 `./train.sh --run runs/eval --eval-only models/pilot/driver.onnx`。Windows 将 `./train.sh` 换成 `train.cmd`。可增加 `--players 3` 或 `--players 4` 对阵多台困难电脑。双人评估交换两个出生位置。加 `--hide-items` 会在模型输入里遮去地面道具，场内仍按原规则生成和拾取道具。
 
 ## 自定义 ONNX
 
@@ -53,6 +53,6 @@ train.cmd --game "D:\Games\Tank-Trouble" --godot "D:\Godot\Godot_mono_console.ex
 
 精确的顺序、方向、归一化与填充值由游戏 `src/policy/BoardObservation.cs` 定义。训练和正式游戏调用同一个编码器。游戏每四个物理帧取最大分数动作，油门和转向维持四帧，发射只在第一帧按下。动作编号为 `((油门 + 1) * 3 + 转向 + 1) * 2 + 发射`。油门依次为后退、松开、前进；转向依次为左、不转、右；发射取 0 或 1。拾取靠碰撞，散射和激光用同一个发射键，护盾和加速按游戏规则生效。
 
-训练器可在单机离线比赛，部署游戏只需要 ONNX 文件。每个运行目录中的 `best.pt` 和 `best.onnx` 对应同一代车手。以训练好的权重开始新一轮 PPO，可用 `./train.sh --run runs/next --init runs/pilot/best.pt --seed 1103`。
+训练器可在单机离线比赛，部署游戏只需要 ONNX 文件。以当前选中的权重开始新一轮 PPO，可用 `./train.sh --run runs/next --init runs/pilot/best.pt --seed 1103`。
 
-本仓库的 `models/` 用于存放本机权重和评估记录，Git 会忽略该目录。从头训练即可生成自己的模型。
+留出评估结束后，选中的车手写入 `models/<运行目录名>/driver.onnx`，同目录的 `summary.json` 是这次留出评估的结果。写入时先放在临时目录，核对合约和输出形状后再换入。Git 忽略 `models/`。开局页显示的名称是运行目录名。

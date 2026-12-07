@@ -53,7 +53,7 @@ def export(model, path, sample):
     torch.onnx.export(model, (sample,), str(path), input_names=["board"], output_names=["actions"],
                       opset_version=17, dynamo=False, external_data=False)
     graph = onnx.load(path)
-    onnx.helper.set_model_props(graph, {"name": "Maze Pilot", "contract": CONTRACT})
+    onnx.helper.set_model_props(graph, {"contract": CONTRACT})
     onnx.checker.check_model(graph)
     onnx.save(graph, path)
     opts = ort.SessionOptions()

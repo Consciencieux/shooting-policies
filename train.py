@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+from typing import cast
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,7 @@ import tempfile
 import numpy as np
 import torch
 import torch.nn.functional as F
-from policy import Driver, RECORD, export
+from policy import CONTRACT, Driver, RECORD, export
 from progress import Progress, Tally, rollout_detail, run_process
 
 
@@ -165,6 +166,61 @@ def ppo(model, optimizer, data, board=None):
             board.close()
 
 
+def publish(out, source):
+    """Write the selected driver into models/<run>/ after the held-out evaluation."""
+    source = Path(source)
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    root = Path(__file__).resolve().parent / "models"
+    root.mkdir(parents=True, exist_ok=True)
+    name = out.name
+    destination = root / name
+    with tempfile.TemporaryDirectory(dir=root) as staging:
+        package = Path(staging) / name
+        package.mkdir()
+        _write_driver(source, package / "driver.onnx", name)
+        summary_path = out / "heldout" / "summary.json"
+        if summary_path.is_file():
+            shutil.copyfile(summary_path, package / "summary.json")
+        _check_driver(package / "driver.onnx")
+        backup = root / f"{name}.previous"
+        if destination.exists():
+            if backup.exists():
+                shutil.rmtree(backup)
+            destination.rename(backup)
+        try:
+            package.rename(destination)
+        except OSError:
+            if backup.exists() and not destination.exists():
+                backup.rename(destination)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
+    print(f"  模型  {destination / 'driver.onnx'}", flush=True)
+
+
+def _write_driver(source, dest, name):
+    import onnx
+    model = onnx.load(source)
+    props = {entry.key: entry.value for entry in model.metadata_props}
+    if props.get("contract") != CONTRACT:
+        raise ValueError(f"Model contract: {props.get('contract')}")
+    props["name"] = name
+    onnx.helper.set_model_props(model, props)
+    onnx.checker.check_model(model)
+    onnx.save(model, dest)
+
+
+def _check_driver(path):
+    import onnxruntime as ort
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = options.inter_op_num_threads = 1
+    session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
+    result = cast(np.ndarray, session.run(None, {"board": np.zeros((1, 699), np.float32)})[0])
+    if result.shape != (1, 18):
+        raise ValueError(f"Unexpected action shape from {path}")
+
+
 def summary(rows):
     results=np.array([r["result"] for r in rows])
     return dict(matches=len(rows), wins=int(sum(results==1)), losses=int(sum(results==-1)), draws=int(sum(results==0)),
@@ -294,6 +350,7 @@ def main():
         torch.set_rng_state(state["rng"])
         start=state["iteration"]+1; best=state["best"]
         history=[out / p for p in state["history"]]
+        selected=out / state["selected"] if state.get("selected") else out / "best.onnx"
     else:
         start=1
         warm=out/"warm.onnx"
@@ -311,7 +368,7 @@ def main():
         torch.save(model.state_dict(),out/"warm.pt")
         torch.save(model.state_dict(),out/"best.pt")
         history=[warm]; best=evaluate(args,warm,4_000_000,8,out/"selection-warm",title="热身选模")
-        shutil.copyfile(warm,out/"best.onnx")
+        selected=warm
     for iteration in range(start,args.iterations+1):
         folder=out/f"iter-{iteration:03d}"
         data=collect(args,folder,"ppo",history[-1],args.seed+iteration*40_000,args.matches,history,
@@ -321,11 +378,13 @@ def main():
         history.append(candidate)
         score=evaluate(args,candidate,4_000_000,8,folder/"selection",title=f"第 {iteration}/{args.iterations} 轮选模")
         if score>=best:
-            best=score; shutil.copyfile(candidate,out/"best.onnx")
+            best=score; selected=candidate
             torch.save(model.state_dict(),out/"best.pt")
         torch.save(dict(model=model.state_dict(),optimizer=optimizer.state_dict(),iteration=iteration,
-                        best=best,history=[str(p.relative_to(out)) for p in history],rng=torch.get_rng_state()),folder/"resume.pt")
-    evaluate(args,out/"best.onnx",7_000_000,args.pairs,out/"heldout",title="留出评估")
+                        best=best,selected=str(selected.relative_to(out)),
+                        history=[str(p.relative_to(out)) for p in history],rng=torch.get_rng_state()),folder/"resume.pt")
+    evaluate(args,selected,7_000_000,args.pairs,out/"heldout",title="留出评估")
+    publish(out, selected)
 
 
 def prepare(args, command, log_path):
