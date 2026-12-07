@@ -16,13 +16,19 @@ train.cmd
 
 脚本优先使用 uv，按 `uv.lock` 准备 Python 3.12 和依赖，再构建游戏、导入资源并启动训练。没有安装 uv 时，脚本用本机 Python 3.12 创建虚拟环境，通过 pip 安装依赖。默认输出到 `runs/pilot/`。
 
+不带训练参数时，脚本先打开选择面板。方向键换行和换选项，回车开始，Esc 取消。没有终端时改为输入「行号 选项号」。
+
+面板可以选择训练或只评估、每组场数、PPO 轮数，以及留出评估时的电脑数量。训练采样仍是四组对局，不随评估人数改变。留出配对数仍是脚本传入的 `--pairs 48`。
+
+运行目录里如果有尚未达到设定轮数的 `iter-*/resume.pt`，开始前会询问接着训练还是重新开始。写了 `--iterations`、`--matches`、`--players`、`--pairs` 或 `--pairs-per-job` 时也会先询问，但不再打开选择面板。`--resume`、`--eval-only`、`--init` 和 `--demo` 直接按命令运行。`--run`、`--game`、`--godot`、`--seed`、`--workers` 和 `--timeout` 仍会打开面板。
+
 脚本会寻找同级的 `Tank-Trouble`，也支持训练仓库在 `Documents/Research/`、游戏在 `Documents/Development/` 的布局。其他位置可直接传 `--game` 和 `--godot`，也可以设置环境变量 `GAME` 和 `GODOT`。例如：
 
 ```cmd
 train.cmd --game "D:\Games\Tank-Trouble" --godot "D:\Godot\Godot_mono_console.exe" --run runs/next
 ```
 
-直接用 uv 启动同样的训练可执行 `uv run --locked python train.py --prepare-game --pairs 48`。下列示例中的训练参数也可以传给两个脚本。
+直接用 uv 启动同样的训练可执行 `uv run --locked python train.py --prepare-game --pairs 48`。这条命令不打开面板；要打开面板可加上 `--choose`。下列示例中的训练参数也可以传给两个脚本。
 
 1. 四组各 64 场示范覆盖三种地图尺寸、道具开关、不同难度和人数。示范车手演示走迷宫、倒车避弹、驶向道具和开火。网络先用这些动作做监督学习。
 2. 用网络开车，记录它实际开到的位置，让示范车手给这些局面标注动作，再训练一次。训练器保留这个模型作为第一个候选。

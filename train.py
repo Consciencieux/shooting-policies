@@ -175,12 +175,20 @@ def main():
     parser.add_argument("--players", choices=(2,3,4), type=int, default=2)
     parser.add_argument("--pairs", type=int, default=40)
     parser.add_argument("--pairs-per-job", type=int, default=4)
+    parser.add_argument("--choose", action="store_true",
+                        help="Open the start panel before building the game")
     initial = parser.add_mutually_exclusive_group()
     initial.add_argument("--resume", type=Path)
     initial.add_argument("--init", type=Path, help="Start PPO from a trained Driver state dict")
     args = parser.parse_args()
     if args.hide_items and not args.eval_only:
         parser.error("--hide-items requires --eval-only")
+    if not (args.resume or args.eval_only or args.init or args.demo):
+        from panel import choose, latest_resume
+        if "--choose" in sys.argv or latest_resume(args.run, args.iterations) is not None:
+            if choose(args, settings="--choose" in sys.argv) is None:
+                print("已取消。")
+                return
     torch.set_num_threads(2); torch.manual_seed(args.seed)
     args.game = args.game.resolve()
     if args.prepare_game:
