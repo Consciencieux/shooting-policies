@@ -34,6 +34,22 @@ uv run --locked python guard_finetune.py --finalize runs/guard-tuning/候选目�
 
 `--previous-onnx` 可以让旧车手在相同地图和出生位上对照复测。Godot 采样如果在退出时发生原生异常，训练器会核对比分、出生位和样本记录。完整批次可以继续用，缺少数据的批次自动重跑。
 
+## 续训躲自己的反弹弹
+
+先用含炮口碰撞修复的 Tank Trouble 源码。训练在真实 Godot 迷宫里混合守点对局和自己的回弹练习。车手预测接下来 0.8 秒里已有炮弹与九种驾驶动作的交会，PPO 会对自己的反弹弹造成的淘汰额外扣分。练习同时覆盖不同初始车身朝向。
+
+```sh
+uv run --locked python return_finetune.py --weights models/旧车手/driver.pt --previous models/旧车手/driver.onnx --run runs/return-training
+```
+
+读取运行目录中 `selection.json` 的候选路径，然后用未参与训练和选模的地图种子复测。开关道具分别在每个种子交换出生位。旧模型在同一份已修复的游戏上跑作对照，报告单独列出出膛命中、反弹自伤和因反弹被淘汰的次数。
+
+```sh
+uv run --locked python return_finetune.py --finalize runs/return-training/候选目录/driver.onnx --previous models/旧车手/driver.onnx --run runs/return-final --test-seed 15200000 --test-pairs 32
+```
+
+当两种模式都过半、出膛自伤为零且反弹自伤次数低于旧模型时，脚本才把候选发布到 `models/`。
+
 ## 训练
 
 准备好 Tank Trouble 源码、.NET 11 SDK 和 Godot 4.7.2 .NET 编辑器。在本仓库运行对应平台的脚本即可开始训练。

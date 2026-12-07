@@ -29,6 +29,7 @@ class Scenario:
     seconds: int = 38
     opponent: Path | None = None
     trial: str = "policy"
+    self_return_penalty: int = 0
 
 
 COMBAT = (
@@ -56,6 +57,12 @@ def prepare_game(godot, source, staged, logs):
         raise RuntimeError("The game projectile loop is missing the supported rollout hook")
     controller.write_text(text.replace(hook, hook + "\n                    RecordPracticeHit(t,Shots[i]);"),
                           encoding="utf-8")
+    projectile = staged / "src" / "Projectile.cs"
+    text = projectile.read_text(encoding="utf-8")
+    bounce = "Direction=Direction.Bounce(normal).Normalized();"
+    if text.count(bounce) != 1:
+        raise RuntimeError("The game projectile loop is missing the bounce counter hook")
+    projectile.write_text(text.replace(bounce, bounce+"\n            PracticeBounces++;"),encoding="utf-8")
     for name, cmd in (("build", ["dotnet", "build", "TankGame.csproj", "--disable-build-servers", "-p:NuGetAudit=false"]),
                       ("import", [godot, "--headless", "--editor", "--import"])):
         with (logs / f"{name}.log").open("w") as log:
@@ -67,7 +74,8 @@ def rollout(args, dest, scenario, mode, seed, count, model=None, goal=1, pairs=F
     job = dict(Output=str(dest), Mode=mode, Model=str(model or ""), Opponent=str(scenario.opponent or ""),
                Rival=scenario.rival, Drill=scenario.drill, Seed=seed, Matches=count, Goal=goal,
                Seconds=scenario.seconds, Items=scenario.items, Pair=pairs,
-               MaxRounds=max_rounds if max_rounds else (1 if goal == 1 else 40), Trial=scenario.trial)
+               MaxRounds=max_rounds if max_rounds else (1 if goal == 1 else 40), Trial=scenario.trial,
+               SelfReturnPenalty=scenario.self_return_penalty)
     config = dest.with_suffix(".job")
     config.write_text(json.dumps(job))
     command = [args.godot, "--headless", "--fixed-fps", "60", "--path", str(args.staged),
@@ -197,6 +205,7 @@ def stats(rows):
         "burst_fire_before_250ms": sum(0<=r["firstBurstTick"]<15 for r in rows),
         **{k: sum(r[k] for r in rows) for k in ("selfHits", "burstHits", "burstSelfHits", "sideHits",
                                                "sideSelfHits", "drillRounds", "drillPassed")},
+        **{k:sum(r[k] for r in rows) for k in ("muzzleSelfHits","reflectedSelfHits","reflectedEliminations")},
     }
 
 

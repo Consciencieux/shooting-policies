@@ -1,5 +1,10 @@
 using Godot;
 
+public partial class Projectile
+{
+    internal int PracticeBounces { get; set; }
+}
+
 public partial class MatchController
 {
     internal void AddPracticeShot(Tank owner, Vector2 origin, Vector2 direction)

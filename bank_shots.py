@@ -7,6 +7,8 @@ from torch.nn import functional as F
 
 
 class BankShots(nn.Module):
+    trajectory_segments=3
+    near_self_limit=190
     def __init__(self, model, strength=1.0):
         super().__init__()
         self.model = model
@@ -23,15 +25,15 @@ class BankShots(nn.Module):
         self.register_buffer("aim_steps",torch.tensor([0.,0.,0.,1.,1.,2.,2.,3.,3.,4.,4.]))
         self.register_buffer("aim_sign",torch.tensor([-1,0,1,-1,1,-1,1,-1,1,-1,1]))
 
-    def wall_distance(self, x, y, dx, dy, vertical, horizontal):
+    def wall_distance(self, x, y, dx, dy, vertical, horizontal, margin=8.):
         nx=dx.unsqueeze(-1)
         ny=dy.unsqueeze(-1)
-        tx=(self.vertical_x-8*torch.sign(nx)-x.unsqueeze(-1))/torch.where(nx.abs()>1e-5,nx,1.)
-        ty=(self.horizontal_y-8*torch.sign(ny)-y.unsqueeze(-1))/torch.where(ny.abs()>1e-5,ny,1.)
+        tx=(self.vertical_x-margin*torch.sign(nx)-x.unsqueeze(-1))/torch.where(nx.abs()>1e-5,nx,1.)
+        ty=(self.horizontal_y-margin*torch.sign(ny)-y.unsqueeze(-1))/torch.where(ny.abs()>1e-5,ny,1.)
         along_y=y.unsqueeze(-1)+tx*ny-self.vertical_y
         along_x=x.unsqueeze(-1)+ty*nx-self.horizontal_x
-        v=(nx.abs()>1e-5)&(tx>.001)&(along_y>=-7)&(along_y<=103)&vertical
-        h=(ny.abs()>1e-5)&(ty>.001)&(along_x>=-7)&(along_x<=103)&horizontal
+        v=(nx.abs()>1e-5)&(tx>.001)&(along_y>=1-margin)&(along_y<=95+margin)&vertical
+        h=(ny.abs()>1e-5)&(ty>.001)&(along_x>=1-margin)&(along_x<=95+margin)&horizontal
         tx=torch.where(v,tx,10000.).amin(dim=-1)
         ty=torch.where(h,ty,10000.).amin(dim=-1)
         vertical_first=tx<ty
@@ -47,6 +49,16 @@ class BankShots(nn.Module):
         valid=(projection>0)&(offset.abs()<radius)&(intersect<max_distance)
         return torch.where(valid,intersect.clamp_min(0),10000.)
 
+    @staticmethod
+    def maze_walls(board):
+        field=board[:,204:].reshape(-1,5,9,11)
+        valid=field[:,0]>0
+        left=F.pad(field[:,3]>0,(0,1))
+        up=F.pad(field[:,4]>0,(0,0,0,1))
+        vertical=((F.pad(valid,(0,1))|F.pad(valid,(1,0)))&~left).flatten(1).unsqueeze(1)
+        horizontal=((F.pad(valid,(0,0,0,1))|F.pad(valid,(0,0,1,0)))&~up).flatten(1).unsqueeze(1)
+        return vertical,horizontal
+
     def geometry(self, board):
         global_angle=board[:,39:40]*(2*math.pi)
         cos,sin=global_angle.cos(),global_angle.sin()
@@ -56,19 +68,14 @@ class BankShots(nn.Module):
         local_y=board[:,41:42]*1152
         target_x=start_x+cos*local_x-sin*local_y
         target_y=start_y+sin*local_x+cos*local_y
-        field=board[:,204:].reshape(-1,5,9,11)
-        valid=field[:,0]>0
-        left=F.pad(field[:,3]>0,(0,1))
-        up=F.pad(field[:,4]>0,(0,0,0,1))
-        vertical=((F.pad(valid,(0,1))|F.pad(valid,(1,0)))&~left).flatten(1).unsqueeze(1)
-        horizontal=((F.pad(valid,(0,0,0,1))|F.pad(valid,(0,0,1,0)))&~up).flatten(1).unsqueeze(1)
+        vertical,horizontal=self.maze_walls(board)
         dx=cos*self.cos_offsets-sin*self.sin_offsets
         dy=sin*self.cos_offsets+cos*self.sin_offsets
         x,y=start_x,start_y
         total=torch.zeros_like(dx)
         best=torch.full_like(dx,10000.)
         own=torch.full_like(dx,10000.)
-        for i in range(3):
+        for i in range(self.trajectory_segments):
             distance,vertical_hit=self.wall_distance(x,y,dx,dy,vertical,horizontal)
             if i==0:
                 allowed=distance>27
@@ -77,7 +84,7 @@ class BankShots(nn.Module):
             if i>0:
                 risk=self.contact(x,y,dx,dy,start_x,start_y,distance)
                 own=torch.minimum(own,torch.where(risk<9999,risk+total,10000.))
-            if i==2:
+            if i==self.trajectory_segments-1:
                 break
             distance=distance.clamp_max(1200)
             total=total+distance
@@ -95,7 +102,7 @@ class BankShots(nn.Module):
         near_target=(board[:,12:13]<.52)&(board[:,17:18]>0)
         safe=allowed&(hit<650)&(hit+4<own)&near_target
         ready=safe[:,:3]&available&~danger&~burst
-        bad_now=(~allowed[:,:3]|((own[:,:3]<190)&(own[:,:3]<hit[:,:3])))&~burst
+        bad_now=(~allowed[:,:3]|((own[:,:3]<self.near_self_limit)&(own[:,:3]<hit[:,:3])))&~burst
         firing=self.strength*(ready.float()*12-bad_now.float()*5).unsqueeze(1)
         risk=(hit*.007+self.aim_steps*.7)
         choice=torch.where(safe,risk,1000.).argmin(1,keepdim=True)

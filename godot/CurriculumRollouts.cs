@@ -6,7 +6,7 @@ using System.Text.Json;
 
 public sealed record CurriculumJob(string Output, string Mode, string Model, string Opponent,
     string Rival, string Drill, int Seed, int Matches, int Goal, int Seconds,
-    bool Items, bool Pair, int MaxRounds, string Trial = "policy");
+    bool Items, bool Pair, int MaxRounds, string Trial = "policy", int SelfReturnPenalty = 0);
 
 public partial class CurriculumRollouts : Node
 {
@@ -23,6 +23,8 @@ public partial class CurriculumRollouts : Node
     private readonly HashSet<ulong> burstShots = new(), sideShots = new();
     private int number, round, seat, wins, losses, draws, selfHits, burstSelfHits, burstHits;
     private int sideHits, sideSelfHits;
+    private int muzzleSelfHits, reflectedSelfHits, reflectedEliminations;
+    private bool lethalReturn, survivedReturn;
     private int[] pickups = new int[5], uses = new int[5];
     private bool[] hadItem = new bool[5];
     private bool ended, prepared, settled;
@@ -62,6 +64,7 @@ public partial class CurriculumRollouts : Node
             ReduceMotion = true
         };
         wins = losses = draws = selfHits = burstHits = burstSelfHits = sideHits = sideSelfHits = drillRounds = drillPassed = 0;
+        muzzleSelfHits = reflectedSelfHits = reflectedEliminations = 0;
         pickups = new int[5]; uses = new int[5]; hadItem = new bool[5];
         ended = prepared = settled = false;
         AddChild(match);
@@ -92,6 +95,7 @@ public partial class CurriculumRollouts : Node
         burstShots.Clear(); sideShots.Clear();
         playingTicks = 0; startTick = -1;
         prepared = settled = hasFired = false;
+        lethalReturn = survivedReturn = false;
         practicePickup = null;
         firstBurstTick = -1;
         self.Driver = new PolicyDriver(new BoardObservation(match, self), Choose);
@@ -113,6 +117,11 @@ public partial class CurriculumRollouts : Node
     {
         if (job.Drill == "match") return;
         match.SuppressPracticeSpawns();
+        if (job.Drill == "self-return")
+        {
+            PrepareReturn();
+            return;
+        }
         var maze = match.Field.Layout;
         var cells = Enumerable.Range(0, maze.Count).OrderBy(_ => random.Next());
         float cell = rules.CellSize;
@@ -156,6 +165,36 @@ public partial class CurriculumRollouts : Node
         }
     }
 
+    private void PrepareReturn()
+    {
+        var maze = match.Field.Layout;
+        var axes = new[] { Vector2.Right, Vector2.Down, Vector2.Left, Vector2.Up };
+        foreach (int id in Enumerable.Range(0, maze.Count).OrderBy(_ => random.Next()))
+        {
+            foreach (var direction in axes.OrderBy(_ => random.Next()))
+            {
+                var center = maze.Center(id) - direction * random.Next(40, 111);
+                var spawn = center + direction * (rules.Muzzle + 2);
+                if (!match.ClearLine(center, spawn, rules.TankRadius) ||
+                    !match.ClearLine(spawn, center + direction * 99, rules.ShotRadius) ||
+                    match.ClearLine(spawn, center + direction * 158, rules.ShotRadius)) continue;
+                var side = direction.Orthogonal();
+                if (!match.ClearLine(center, center + side * 39, rules.TankRadius) &&
+                    !match.ClearLine(center, center - side * 39, rules.TankRadius)) continue;
+                self.Position = center;
+                self.Rotation = direction.Angle() + Mathf.DegToRad(random.Next(-160, 161));
+                // Leave a real opponent elsewhere in the maze and let the shot hit a real wall.
+                int far = Enumerable.Range(0, maze.Count).MaxBy(k => center.DistanceSquaredTo(maze.Center(k)));
+                enemy.Position = maze.Center(far);
+                match.AddPracticeShot(self, spawn, direction);
+                startTick = playingTicks;
+                drillRounds++;
+                return;
+            }
+        }
+        throw new InvalidOperationException("No reachable escape beside a self-return lane");
+    }
+
     private int Choose(float[] board)
     {
         int action;
@@ -193,7 +232,18 @@ public partial class CurriculumRollouts : Node
     {
         if (shot.OwnerTank != self) return;
         var id = shot.GetInstanceId();
-        if (target == self) { selfHits++; if (burstShots.Contains(id)) burstSelfHits++; if (sideShots.Contains(id)) sideSelfHits++; }
+        if (target == self)
+        {
+            selfHits++;
+            if (shot.PracticeBounces > 0)
+            {
+                reflectedSelfHits++;
+                lethalReturn |= self.Effect != Power.Shield;
+            }
+            else if (rules.ShotLife-shot.Life < .025f) muzzleSelfHits++;
+            if (burstShots.Contains(id)) burstSelfHits++;
+            if (sideShots.Contains(id)) sideSelfHits++;
+        }
         else { if (burstShots.Contains(id)) burstHits++; if (sideShots.Contains(id)) sideHits++; }
     }
 
@@ -209,13 +259,21 @@ public partial class CurriculumRollouts : Node
                 playingTicks++;
                 if (self.Effect != Power.None) hadItem[(int)self.Effect] = true;
                 if (job.Drill == "dodge" && startTick >= 0 && playingTicks - startTick == 60 && self.Visible) drillPassed++;
+                if (job.Drill == "self-return" && playingTicks - startTick == 60 && self.Visible)
+                {
+                    survivedReturn = true;
+                    drillPassed++;
+                }
                 hasFired |= self.InFlight > 0;
             }
             if (match.State.Phase != Phase.Resolving || settled) return;
             settled = true;
             int winner = match.State.Winner;
-            int reward = winner < 0 ? 0 : winner == seat ? 1 : -1;
-            if (reward > 0) wins++; else if (reward < 0) losses++; else draws++;
+            int result = winner < 0 ? 0 : winner == seat ? 1 : -1;
+            if (result > 0) wins++; else if (result < 0) losses++; else draws++;
+            if (lethalReturn) reflectedEliminations++;
+            int reward = job.Drill == "self-return" ? (survivedReturn && !lethalReturn ? 1 : -1)
+                : result - (lethalReturn ? job.SelfReturnPenalty : 0);
             if (samples != null)
                 for (int i = 0; i < trajectory.Count; i++)
                 {
@@ -240,6 +298,9 @@ public partial class CurriculumRollouts : Node
                 pickups,
                 uses,
                 selfHits,
+                muzzleSelfHits,
+                reflectedSelfHits,
+                reflectedEliminations,
                 burstHits,
                 burstSelfHits,
                 sideHits,
