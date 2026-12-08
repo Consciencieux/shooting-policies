@@ -4,6 +4,10 @@ from torch import nn
 
 
 class TacticalDriver(nn.Module):
+    local_x: torch.Tensor
+    local_y: torch.Tensor
+    summary_scale: torch.Tensor
+
     def __init__(self):
         super().__init__()
         grid = torch.arange(-2, 3)

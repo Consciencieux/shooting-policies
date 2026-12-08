@@ -3,10 +3,14 @@ import math
 
 import torch
 
-from guard_finetune import BankDuel
+from tankdriver.tasks.guard_finetune import BankDuel
 
 
 class ReturnDriver(BankDuel):
+    times: torch.Tensor
+    gear: torch.Tensor
+    turn: torch.Tensor
+    dodge_strength: float
     trajectory_segments=4
     near_self_limit=430
 

@@ -35,6 +35,8 @@ public partial class CurriculumRollouts : Node
     private int firstBurstTick;
     private readonly Bindings bindings = new();
 
+    private bool IsDodge => job.Drill is "dodge" or "dodge-direct" or "dodge-cross";
+
     public override void _Ready()
     {
         try
@@ -103,10 +105,11 @@ public partial class CurriculumRollouts : Node
         var rivalCoach = new Coach(match, enemy);
         enemy.Driver = new PolicyDriver(new BoardObservation(match, enemy), board =>
         {
-            if (job.Drill == "dodge" || job.Rival == "idle") return Coach.Command(0, 0, false);
+            if (IsDodge || job.Rival == "idle") return Coach.Command(0, 0, false);
             if (opponent != null) return PolicyDriver.Greedy(opponent.Predict(board));
             if (job.Rival == "coach") return rivalCoach.Choose(board, job.Items);
             if (job.Rival == "guard") return Coach.Guard(board);
+            if (job.Rival == "ambush") return rivalCoach.Ambush(board, self);
             int action = Coach.Guard(board);
             int gear = board[13] > 0 && board[12] < .16f && board[36] > 0 ? -1 : 0;
             return action + gear * 6;
@@ -124,27 +127,39 @@ public partial class CurriculumRollouts : Node
         }
         var maze = match.Field.Layout;
         var cells = Enumerable.Range(0, maze.Count).OrderBy(_ => random.Next());
-        float cell = rules.CellSize;
         var axes = new[] { Vector2.Right, Vector2.Down, Vector2.Left, Vector2.Up };
         foreach (int id in cells)
         {
             var center = maze.Center(id);
             foreach (var facing in axes.OrderBy(_ => random.Next()))
             {
-                float distance = job.Drill == "dodge" ? random.Next(147, 222) : random.Next(100, 206);
+                float distance = IsDodge ? random.Next(147, 222) : random.Next(100, 206);
                 var opponentPosition = center + facing * distance;
                 if (!match.ClearLine(center, opponentPosition, rules.TankRadius)) continue;
                 var side = facing.Orthogonal();
                 if (!match.ClearLine(center, center + side * 33, rules.TankRadius) &&
                    !match.ClearLine(center, center - side * 33, rules.TankRadius)) continue;
+                var cross = side;
+                const float crossDistance = 122;
+                if (job.Drill == "dodge-cross")
+                {
+                    if (!match.ClearLine(center, center + cross * crossDistance, rules.ShotRadius))
+                        cross = -cross;
+                    if (!match.ClearLine(center, center + cross * crossDistance, rules.ShotRadius))
+                        continue;
+                }
+
                 self.Position = center;
                 self.Rotation = facing.Angle() + Mathf.DegToRad(random.Next(-95, 96));
                 enemy.Position = opponentPosition;
                 enemy.Rotation = (-facing).Angle();
-                if (job.Drill == "dodge")
+                if (IsDodge)
                 {
                     match.AddPracticeShot(enemy, enemy.Position - facing * rules.Muzzle, -facing);
-                    if (number % 3 == 0 && match.ClearLine(center, center + side * 152, rules.ShotRadius))
+                    if (job.Drill == "dodge-cross")
+                        match.AddPracticeShot(enemy, center + cross * crossDistance, -cross);
+                    if (job.Drill == "dodge" && number % 3 == 0 &&
+                        match.ClearLine(center, center + side * 152, rules.ShotRadius))
                         match.AddPracticeShot(enemy, center + side * 152, -side);
                     startTick = playingTicks;
                 }
@@ -163,6 +178,8 @@ public partial class CurriculumRollouts : Node
                 return;
             }
         }
+        if (IsDodge && job.Mode == "eval" && job.Drill != "dodge")
+            throw new InvalidOperationException($"No lane for {job.Drill} on seed {match.Config.Seed}");
     }
 
     private void PrepareReturn()
@@ -258,7 +275,7 @@ public partial class CurriculumRollouts : Node
                 if (!prepared) { prepared = true; PrepareDrill(); }
                 playingTicks++;
                 if (self.Effect != Power.None) hadItem[(int)self.Effect] = true;
-                if (job.Drill == "dodge" && startTick >= 0 && playingTicks - startTick == 60 && self.Visible) drillPassed++;
+                if (IsDodge && startTick >= 0 && playingTicks - startTick == 60 && self.Visible) drillPassed++;
                 if (job.Drill == "self-return" && playingTicks - startTick == 60 && self.Visible)
                 {
                     survivedReturn = true;

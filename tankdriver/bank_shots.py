@@ -7,6 +7,15 @@ from torch.nn import functional as F
 
 
 class BankShots(nn.Module):
+    vertical_x: torch.Tensor
+    vertical_y: torch.Tensor
+    horizontal_x: torch.Tensor
+    horizontal_y: torch.Tensor
+    sin_offsets: torch.Tensor
+    cos_offsets: torch.Tensor
+    aim_steps: torch.Tensor
+    aim_sign: torch.Tensor
+    strength: float
     trajectory_segments=3
     near_self_limit=190
     def __init__(self, model, strength=1.0):
@@ -75,6 +84,7 @@ class BankShots(nn.Module):
         total=torch.zeros_like(dx)
         best=torch.full_like(dx,10000.)
         own=torch.full_like(dx,10000.)
+        allowed=torch.zeros_like(dx,dtype=torch.bool)
         for i in range(self.trajectory_segments):
             distance,vertical_hit=self.wall_distance(x,y,dx,dy,vertical,horizontal)
             if i==0:

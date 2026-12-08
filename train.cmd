@@ -3,12 +3,12 @@ setlocal
 pushd "%~dp0" || exit /b 1
 
 set "CHOOSE=--choose"
-echo %* | findstr /i /c:"--resume" /c:"--eval-only" /c:"--init" /c:"--demo" /c:"--iterations" /c:"--matches" /c:"--players" /c:"--hide-items" /c:"--pairs" /c:"--pairs-per-job" >nul
+echo %* | findstr /i /c:"--preset" /c:"--benchmark" /c:"--curriculum" /c:"--resume" /c:"--eval-only" /c:"--init" /c:"--demo" /c:"--iterations" /c:"--matches" /c:"--players" /c:"--hide-items" /c:"--pairs" /c:"--pairs-per-job" >nul
 if not errorlevel 1 set "CHOOSE="
 
 where uv >nul 2>&1
 if errorlevel 1 goto fallback
-uv run --locked python train.py --prepare-game --pairs 48 %CHOOSE% %*
+uv run --locked python -m tankdriver.tasks.train --prepare-game %CHOOSE% %*
 goto done
 
 :fallback
@@ -31,7 +31,7 @@ if errorlevel 1 goto done
 :install
 ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
 if errorlevel 1 goto done
-".venv\Scripts\python.exe" train.py --prepare-game --pairs 48 %CHOOSE% %*
+".venv\Scripts\python.exe" -m tankdriver.tasks.train --prepare-game %CHOOSE% %*
 
 :done
 set "result=%errorlevel%"

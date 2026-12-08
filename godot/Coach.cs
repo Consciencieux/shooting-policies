@@ -79,6 +79,25 @@ internal sealed class Coach(MatchController match, Tank self)
         return float.IsFinite(hit) && hit < danger && danger > .55f;
     }
 
+    internal int Ambush(float[] board, Tank enemy)
+    {
+        int guard = Guard(board);
+        if (board[13] > .5f || !enemy.Visible)
+            return guard;
+
+        float turnStep = Mathf.DegToRad(Rules.TurnDegrees) / 15;
+        bool loaded = board[1] < .13f && self.InFlight < Rules.Capacity;
+        for (int offset = 0; offset <= 5; offset++)
+        {
+            float angle = offset * turnStep;
+            if (ShouldFire(self.Rotation + angle, enemy))
+                return Command(0, offset == 0 ? 0 : 1, offset <= 1 && loaded);
+            if (offset > 0 && ShouldFire(self.Rotation - angle, enemy))
+                return Command(0, -1, offset == 1 && loaded);
+        }
+        return guard;
+    }
+
     private int? Dodge(Tank enemy)
     {
         var flights = new List<Flight>();
