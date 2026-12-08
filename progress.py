@@ -59,6 +59,21 @@ def text_width(text):
     return width
 
 
+def fit_width(text, width):
+    if width <= 0:
+        return ""
+    if text_width(text) <= width:
+        return text
+    prefix = []
+    used = text_width("…")
+    for char in text:
+        used += text_width(char)
+        if used > width:
+            break
+        prefix.append(char)
+    return "".join(prefix) + "…"
+
+
 class Tally:
     """Add one rollout job's match count onto a shared evaluation row."""
 
@@ -128,6 +143,16 @@ class Progress:
         with self._lock:
             self._close()
 
+    def log(self, message):
+        with self._lock:
+            if self.tty and self._drawn:
+                self.stream.write(f"\033[{self._drawn}F\033[J")
+                self._drawn = 0
+            self.stream.write(f"  {message}\n")
+            self.stream.flush()
+            if self.tty and self._order:
+                self._paint(force=True)
+
     def _close(self):
         if not self._order:
             return
@@ -169,14 +194,19 @@ class Progress:
         self.stream.flush()
 
     def _render(self):
-        width = self.width or shutil.get_terminal_size((80, 24)).columns
-        lines = [f"  {self._title}"]
-        for key in self._order:
+        size = shutil.get_terminal_size((80, 24))
+        width = max(1, (self.width or size.columns) - 1)
+        lines = [fit_width(f"  {self._title}", width)]
+        keys = sorted(self._order, key=lambda key: (
+            self._rows[key]["current"] >= self._rows[key]["total"],
+            self._rows[key]["current"] == 0,
+        ))[:max(0, size.lines - 2)]
+        for key in keys:
             row = self._rows[key]
             count = f"{row['current']}/{row['total']}"
             body = f"  {count:>7}  {row['label']}  {row['detail']}"
             graphic = "  " + bar(row["current"], row["total"])
-            line = body + graphic if text_width(body + graphic) <= width else body
+            line = body + graphic if text_width(body + graphic) <= width else fit_width(body, width)
             lines.append(line)
         return "\n".join(lines) + "\n"
 
@@ -199,7 +229,7 @@ def run_process(command, log_path, timeout, *, cwd=None, progress_path=None, on_
     progress_path = Path(progress_path) if progress_path else None
     log_path = Path(log_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    if progress_path and not append:
+    if progress_path:
         progress_path.unlink(missing_ok=True)
         Path(str(progress_path) + ".tmp").unlink(missing_ok=True)
     seen = None
