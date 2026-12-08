@@ -267,8 +267,7 @@ public partial class CurriculumRollouts : Node
         }
         int label = job.Mode == "dagger" ? coach.Choose(board, job.Items) : action;
         float reward = 0;
-        if (job.Mode == "ppo" && action % 2 == 1 &&
-            board[2] >= (rules.Capacity - 1f) / rules.Capacity && capacityPenaltyCount < 5)
+        if (!IsDodge && job.Mode == "ppo" && action % 2 == 1 && self.InFlight == rules.Capacity - 1 && board[1] < .06f && capacityPenaltyCount < 5)
         {
             reward = -.03f;
             capacityPenaltyCount++;

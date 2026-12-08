@@ -529,7 +529,7 @@ def train(args, parser):
             f"iter-{iteration:03d}",
         )
         rank = ranking(report, starting_dodge)
-        if rank[0] and rank > best_rank:
+        if rank > best_rank:
             selected = candidate
             best_rank = rank
             history.append(candidate)
