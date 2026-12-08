@@ -1,35 +1,22 @@
 """Train combat and item decisions in a temporary copy of the real Godot game."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import replace
 import json
 from pathlib import Path
 import shutil
-import signal
-import subprocess
 import tempfile
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+from arena import Scenario, evaluate, prepare_game, rollout, stats
+from experiment import (DEFAULT_WORKERS, add_budget, file_reference, record_run,
+                        save_selected, set_budget, write_json)
 from policy import RECORD, export
 from tactics import CombinedDriver, TacticalDriver
-from train import default_game, default_godot, ppo, publish
-
-GUARD_RETEST_SEED = 8_807_000
-
-
-@dataclass(frozen=True)
-class Scenario:
-    name: str
-    rival: str
-    items: bool = False
-    drill: str = "match"
-    seconds: int = 38
-    opponent: Path | None = None
-    trial: str = "policy"
-    self_return_penalty: int = 0
+from train import default_game, default_godot, ppo
 
 
 COMBAT = (
@@ -43,82 +30,6 @@ ITEMS = (
     Scenario("burst-pick", "guard", True, "burst-pick", 12),
     Scenario("burst-fire", "watcher", True, "burst-fire", 10),
 )
-
-
-def prepare_game(godot, source, staged, logs):
-    ignore = shutil.ignore_patterns(".git", ".godot", "dist", ".workbuddy", "bin", "obj", ".DS_Store")
-    shutil.copytree(source, staged, ignore=ignore)
-    for file in (Path(__file__).parent / "godot").iterdir():
-        shutil.copy2(file, staged / "training" / file.name)
-    controller = staged / "src" / "MatchController.cs"
-    text = controller.read_text(encoding="utf-8")
-    hook = "if(Shots[i].Tick(dt,t=>{"
-    if text.count(hook) != 1:
-        raise RuntimeError("The game projectile loop is missing the supported rollout hook")
-    controller.write_text(text.replace(hook, hook + "\n                    RecordPracticeHit(t,Shots[i]);"),
-                          encoding="utf-8")
-    projectile = staged / "src" / "Projectile.cs"
-    text = projectile.read_text(encoding="utf-8")
-    bounce = "Direction=Direction.Bounce(normal).Normalized();"
-    if text.count(bounce) != 1:
-        raise RuntimeError("The game projectile loop is missing the bounce counter hook")
-    projectile.write_text(text.replace(bounce, bounce+"\n            PracticeBounces++;"),encoding="utf-8")
-    for name, cmd in (("build", ["dotnet", "build", "TankGame.csproj", "--disable-build-servers", "-p:NuGetAudit=false"]),
-                      ("import", [godot, "--headless", "--editor", "--import"])):
-        with (logs / f"{name}.log").open("w") as log:
-            subprocess.run(cmd, cwd=staged, stdout=log, stderr=subprocess.STDOUT, check=True)
-
-
-def rollout(args, dest, scenario, mode, seed, count, model=None, goal=1, pairs=False, max_rounds=None):
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    job = dict(Output=str(dest), Mode=mode, Model=str(model or ""), Opponent=str(scenario.opponent or ""),
-               Rival=scenario.rival, Drill=scenario.drill, Seed=seed, Matches=count, Goal=goal,
-               Seconds=scenario.seconds, Items=scenario.items, Pair=pairs,
-               MaxRounds=max_rounds if max_rounds else (1 if goal == 1 else 40), Trial=scenario.trial,
-               SelfReturnPenalty=scenario.self_return_penalty)
-    config = dest.with_suffix(".job")
-    config.write_text(json.dumps(job))
-    command = [args.godot, "--headless", "--fixed-fps", "60", "--path", str(args.staged),
-               "--log-file", str(dest.with_suffix(".engine.log")), "res://training/CurriculumRollouts.tscn", "--", str(config)]
-    output=dest.with_suffix(".json")
-    samples=dest.with_suffix(".bin")
-    for attempt in range(3):
-        for file in (output,samples,dest.with_suffix(".progress")):
-            file.unlink(missing_ok=True)
-        try:
-            with dest.with_suffix(".log").open("w" if not attempt else "a") as log:
-                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=args.timeout)
-            return completed_rollout(output,samples,mode,job)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-            if getattr(error,"returncode",None)==-signal.SIGABRT or isinstance(error,subprocess.TimeoutExpired):
-                try:
-                    rows=completed_rollout(output,samples,mode,job)
-                except (OSError,ValueError):
-                    pass
-                else:
-                    print(f"{dest.name}: 已核对完整结果，保留 Godot 退出异常前写完的数据",flush=True)
-                    return rows
-            if attempt==2:
-                raise
-            print(f"{dest.name}: Godot 未完成采样，重试 {attempt+1}/2",flush=True)
-
-
-def completed_rollout(output,samples,mode,job):
-    rows=json.loads(output.read_text())
-    if len(rows)!=job["Matches"] or any(
-        row.get("seed")!=job["Seed"]+(i//2 if job["Pair"] else i) or row.get("seat")!=i%2
-        for i,row in enumerate(rows)
-    ):
-        raise ValueError(f"{output}: incomplete or mismatched matches")
-    if mode!="eval":
-        size=samples.stat().st_size
-        if size==0 or size%RECORD.itemsize:
-            raise ValueError(f"{samples}: incomplete sample records")
-        records=np.memmap(samples,dtype=RECORD,mode="r")
-        expected=sum(row["wins"]+row["losses"]+row["draws"] for row in rows)
-        if records["end"][-1]!=1 or np.count_nonzero(records["end"])!=expected:
-            raise ValueError(f"{samples}: incomplete round endings")
-    return rows
 
 
 def sample(args, folder, scenarios, mode, seed, count, model=None):
@@ -194,38 +105,6 @@ def imitate(model, data, epochs):
             print(f"  imitation {epoch+1}/{epochs}: {len(board)} actions, loss={loss.item():.3f}", flush=True)
 
 
-def stats(rows):
-    return {
-        "matches": len(rows), "wins": sum(row["result"] == 1 for row in rows),
-        "losses": sum(row["result"] == -1 for row in rows), "draws": sum(row["result"] == 0 for row in rows),
-        "rounds": [sum(row[k] for row in rows) for k in ("wins", "losses", "draws")],
-        "pickups": np.sum([r["pickups"] for r in rows], axis=0).tolist(),
-        "uses": np.sum([r["uses"] for r in rows], axis=0).tolist(),
-        "offered": sum(r["offered"] for r in rows),
-        "burst_fire_before_250ms": sum(0<=r["firstBurstTick"]<15 for r in rows),
-        **{k: sum(r[k] for r in rows) for k in ("selfHits", "burstHits", "burstSelfHits", "sideHits",
-                                               "sideSelfHits", "drillRounds", "drillPassed")},
-        **{k:sum(r[k] for r in rows) for k in ("muzzleSelfHits","reflectedSelfHits","reflectedEliminations")},
-    }
-
-
-def evaluate(args, folder, model, scenarios, pairs, seed, goal=5):
-    jobs = [(scenario, start) for scenario in scenarios for start in range(0, pairs, 4)]
-    def task(job):
-        scenario, start = job
-        rows = rollout(args, folder / f"{scenario.name}-{start}", scenario, "eval", seed+start,
-                       2 * min(4, pairs-start), model, goal=1 if scenario.drill != "match" else goal, pairs=True)
-        return scenario.name, rows
-    rows = {scenario.name: [] for scenario in scenarios}
-    with ThreadPoolExecutor(args.workers) as pool:
-        for name, batch in pool.map(task, jobs):
-            rows[name].extend(batch)
-    summary = {name: stats(batch) for name, batch in rows.items()}
-    (folder / "summary.json").write_text(json.dumps(summary, indent=2))
-    print(folder.name, summary, flush=True)
-    return summary
-
-
 def rate(summary, key):
     return summary[key]["wins"] / summary[key]["matches"]
 
@@ -296,7 +175,7 @@ def train_combat(args,model,optimizer,selection):
         folder = out / f"combat-ppo-{i+1}"
         data = sample(args, folder, COMBAT[:4] + history_opponents(history), "ppo",
                       args.seed+40_000+10_000*i, args.matches, history[-1])
-        ppo(model, optimizer, data)
+        write_json(folder / "ppo.json", ppo(model, optimizer, data))
         path = save_candidate(model, folder, data[0][0])
         history.append(path)
         score = combat_score(evaluate(args, folder/"selection", path, selection, 8, 4_200_000, goal=3))
@@ -327,7 +206,7 @@ def train_items(args, model, combat_path, combat_data):
         folder = out / f"item-ppo-{i+1}"
         data = sample(args, folder, ITEMS + COMBAT[:3] + history_opponents(history), "ppo",
                       args.seed+190_000+10_000*i, args.matches, history[-1])
-        ppo(model,optimizer,data)
+        write_json(folder / "ppo.json", ppo(model, optimizer, data))
         path = save_candidate(model,folder,data[0][0])
         history.append(path)
     selected=select_items(args,combat_path,history[1:])
@@ -355,28 +234,7 @@ def select_items(args,combat_path,candidates):
 def finish(args, combat_path, item_path):
     out=args.run
     selected=save_candidate(combined_policy(combat_path,item_path),out/"combined",torch.zeros(699))
-    retest(args, selected, out/"heldout", combat_path, item_path)
-    publish(out,selected)
-    name=(out/"published").read_text().strip()
-    shutil.copyfile(selected.with_suffix(".pt"), Path(__file__).resolve().parent/"models"/name/"driver.pt")
-
-
-def retest(args, model, folder, combat_path=None, item_path=None):
-    benchmark = (replace(COMBAT[0], seconds=90), replace(ITEMS[0], seconds=90),
-                 COMBAT[4], ITEMS[2], ITEMS[3])
-    results = evaluate(args, folder, model, benchmark, args.pairs, GUARD_RETEST_SEED)
-    if combat_path:
-        stage_one = evaluate(args, folder/"combat-stage", combat_path, benchmark[:1]+benchmark[2:3],
-                             args.pairs, GUARD_RETEST_SEED)
-        report = {"seed_start": GUARD_RETEST_SEED, "seed_pairs": args.pairs, "selected": str(model.relative_to(args.run)),
-                  "combat_checkpoint": str(combat_path.relative_to(args.run)), "combat_stage": stage_one,
-                  "item_checkpoint": str(item_path.relative_to(args.run)),
-                  "final": results, "scatter_comparison": json.loads((folder.parent/"burst-comparisons"/"summary.json").read_text()),
-                  "power_order": ["none", "shield", "boost", "burst", "laser"]}
-        if args.baseline:
-            report["baseline"]=evaluate(args,folder/"baseline",args.baseline.resolve(),benchmark[:3],
-                                         args.pairs,GUARD_RETEST_SEED)
-        (folder/"summary.json").write_text(json.dumps(report, indent=2) + "\n")
+    save_selected(out, selected, selected.with_suffix(".pt"), "CombinedDriver")
 
 
 def main(argv=None):
@@ -384,40 +242,50 @@ def main(argv=None):
     parser.add_argument("--game", type=Path, default=default_game())
     parser.add_argument("--godot", default=default_godot())
     parser.add_argument("--run", type=Path, default=Path("runs/guard-and-items"))
-    parser.add_argument("--matches", type=int, default=120)
-    parser.add_argument("--pairs", type=int, default=24)
-    parser.add_argument("--workers", type=int, default=4)
+    add_budget(parser, default="scratch")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parser.add_argument("--timeout", type=int, default=1800)
     parser.add_argument("--seed", type=int, default=1837)
-    parser.add_argument("--combat-rounds", type=int, default=2)
-    parser.add_argument("--item-rounds", type=int, default=2)
-    parser.add_argument("--eval-only", type=Path)
+    parser.add_argument("--combat-rounds", type=int)
+    parser.add_argument("--item-rounds", type=int)
     parser.add_argument("--resume-combat", type=Path, help="Start the item stage from a combat driver.onnx with its driver.pt")
-    parser.add_argument("--baseline", type=Path, help="Compare an older policy on the same held-out starts")
-    args=parser.parse_args(argv)
-    if min(args.matches,args.pairs,args.workers,args.timeout)<=0 or min(args.combat_rounds,args.item_rounds)<0:
+    args = parser.parse_args(argv)
+    set_budget(args, "combat_rounds", "item_rounds")
+    if min(args.matches,args.workers,args.timeout)<=0 or min(args.combat_rounds,args.item_rounds)<0:
         parser.error("Enter positive counts and nonnegative PPO rounds.")
     args.game=args.game.resolve()
     args.run=args.run.resolve()
     args.run.mkdir(parents=True,exist_ok=True)
     if not (args.game/"TankGame.csproj").is_file():
         parser.error("Supply the Tank-Trouble source directory using --game.")
-    if args.baseline and not args.baseline.is_file():
-        parser.error(f"Baseline model is missing: {args.baseline}")
-    if args.eval_only and not args.eval_only.is_file():
-        parser.error(f"Evaluation model is missing: {args.eval_only}")
+    if args.preset == "standard" and args.resume_combat is None:
+        parser.error("--preset standard requires --resume-combat with a tactical combat checkpoint")
+    if args.preset == "scratch" and args.resume_combat is not None:
+        parser.error("--preset scratch starts from fresh weights and cannot use --resume-combat")
+    if args.resume_combat:
+        for model_path in (args.resume_combat, args.resume_combat.with_suffix(".pt")):
+            if not model_path.is_file():
+                parser.error(f"Input file not found: {model_path}")
     if not (editor:=shutil.which(args.godot)):
         parser.error("Supply the Godot .NET executable using --godot.")
     args.godot=str(Path(editor).resolve())
+    inputs = {}
+    if args.resume_combat:
+        inputs = {"combat_model": file_reference(args.resume_combat),
+                  "combat_weights": file_reference(args.resume_combat.with_suffix(".pt"))}
+    record_run(args, "curriculum.py", inputs=inputs, settings={
+        "optimizer": "Adam",
+        "learning_rates": {"combat": .00014, "items": .00010},
+        "imitation_epochs": [24, 16, 14],
+        "selection_seeds": {"combat": 4_200_000, "items": 4_400_000},
+        "selection_pairs": 8,
+    })
     torch.set_num_threads(2)
     torch.manual_seed(args.seed)
     with tempfile.TemporaryDirectory(prefix="tank-curriculum-") as directory:
         args.staged=Path(directory)/"game"
         prepare_game(args.godot,args.game,args.staged,args.run)
-        if args.eval_only:
-            retest(args,args.eval_only.resolve(),args.run/"heldout")
-        else:
-            train(args)
+        train(args)
 
 
 if __name__=="__main__":

@@ -1,42 +1,36 @@
-"""Start panel for train.py.
-
-Arrow keys change the current row when both streams are terminals. A pipe falls
-back to numbered input. The rows are this project's real choices: whether to
-train or test an existing driver, how many matches each rollout group plays,
-how many PPO rounds to run, and how the held-out evaluation is configured.
-"""
+"""Interactive choices for training and testing an existing driver."""
+import json
 import os
 import sys
 from contextlib import contextmanager
 from pathlib import Path
 
+from experiment import PRESETS, set_budget
 from progress import text_width
 
 
-PRESETS = {
+TEST_OPTIONS = {
     "players": ("2", "3", "4"),
-    "matches": ("32", "64", "128"),
-    "iterations": ("1", "5", "10"),
     "pairs": ("16", "32", "48", "64"),
 }
 LABELS = {
     "task": "要做什么",
+    "preset": "训练档位",
     "players": "测试几台车",
-    "matches": "每组打几场",
-    "iterations": "训练几轮",
     "pairs": "测试地图数",
 }
 VALUE_LABELS = {
-    "train": "从头训练",
-    "eval": "只测试现有模型",
+    "train": "训练模型",
+    "eval": "快速测试现有模型",
+    "quick": "冒烟",
+    "scratch": "从零重训",
 }
-UNITS = {"players": "台", "matches": "场", "iterations": "轮", "pairs": "张"}
+UNITS = {"players": "台", "pairs": "张"}
 HINTS = {
-    "task": "从头训练先采集示范和纠偏对局。只测试会读取已有模型并报告胜率。",
-    "players": "最终测试每场上阵的车手总数，包含待评估的车手。",
-    "matches": "示范、纠偏和每轮 PPO 各采集四组对局。这里设置每组的场数。",
-    "iterations": "策略更新的总轮数。每轮保存检查点，可以继续训练。",
-    "pairs": "最终测试对开关道具各使用这一数量的地图种子，每个种子打两场。两车对战会交换出生位。",
+    "task": "快速测试对阵游戏电脑。正式复测通过命令行的 --benchmark 运行。",
+    "preset": "冒烟检查训练链路。从现有权重接力可用 --preset standard --init。",
+    "players": "每场上阵的车手总数，包含待评估的车手。",
+    "pairs": "关道具和开道具各用这些地图，每个种子打两场。两车测试会交换出生位。",
 }
 
 
@@ -46,7 +40,9 @@ def choices(key, *, has_model, current=None):
         if has_model:
             values.append("eval")
         return values
-    values = list(PRESETS[key])
+    if key == "preset":
+        return ["quick", "scratch"]
+    values = list(TEST_OPTIONS[key])
     if current is not None and str(current) not in values:
         values.append(str(current))
         values.sort(key=int)
@@ -57,14 +53,14 @@ def options(key, selected, *, has_model):
     values = choices(key, has_model=has_model, current=selected.get(key))
     if key == "task":
         return [(value, VALUE_LABELS[value]) for value in values]
+    if key == "preset":
+        return [(value, f"{VALUE_LABELS[value]}（{PRESETS[value].rounds} 轮／每组 {PRESETS[value].matches} 场）")
+                for value in values]
     return [(value, f"{value} {UNITS[key]}") for value in values]
 
 
 def rows_for(selected, *, has_model):
-    order = ["task"]
-    if selected["task"] == "train":
-        order += ["matches", "iterations"]
-    order += ["players", "pairs"]
+    order = ["task", "preset"] if selected["task"] == "train" else ["task", "players", "pairs"]
     return [
         key for key in order
         if len(choices(key, has_model=has_model, current=selected.get(key))) > 1
@@ -75,7 +71,7 @@ def keep_valid(selected, *, has_model):
     allowed = choices("task", has_model=has_model)
     if selected["task"] not in allowed:
         selected["task"] = allowed[0]
-    for key in PRESETS:
+    for key in TEST_OPTIONS:
         values = choices(key, has_model=has_model, current=selected[key])
         if selected[key] not in values:
             selected[key] = values[0]
@@ -86,8 +82,7 @@ def selection_from(args, *, has_model):
     selected = {
         "task": "train",
         "players": str(args.players),
-        "matches": str(args.matches),
-        "iterations": str(args.iterations),
+        "preset": args.preset if args.preset in ("quick", "scratch") else "scratch",
         "pairs": str(args.pairs),
     }
     return keep_valid(selected, has_model=has_model)
@@ -106,10 +101,13 @@ def published_driver(run):
 
 def model_ready(run):
     run = Path(run)
-    return published_driver(run).is_file() or (run / "warm.onnx").is_file()
+    return eval_driver(run).is_file()
 
 
 def eval_driver(run):
+    candidate = Path(run) / "candidate" / "driver.onnx"
+    if candidate.is_file():
+        return candidate
     published = published_driver(run)
     if published.is_file():
         return published
@@ -122,8 +120,9 @@ def apply(args, selected):
     if selected["task"] == "eval":
         args.eval_only = eval_driver(args.run)
         return args
-    args.matches = int(selected["matches"])
-    args.iterations = int(selected["iterations"])
+    args.preset = selected["preset"]
+    args.matches = args.iterations = None
+    set_budget(args, "iterations")
     return args
 
 
@@ -148,7 +147,7 @@ def frame(selected, rows, cursor, run, has_model):
     if selected["task"] == "eval":
         lines.append(f"  测试模型  {eval_driver(run)}")
     elif has_model:
-        lines.append("  重新训练会覆盖这个目录里的热身模型和已保存轮次。已发布的车手按完成时间另存。")
+        lines.append("  重新训练会覆盖本目录的热身模型、已保存轮次和候选。")
     lines.append("")
     label_width = max((text_width(LABELS[key]) for key in rows), default=0)
     for index, key in enumerate(rows):
@@ -383,9 +382,13 @@ def choose(args, *, ask=ask_resume, panel=run_panel, settings=True):
     if args.resume or args.eval_only or args.init or args.demo:
         return args
     has_model = model_ready(args.run)
-    pending = latest_resume(args.run, args.iterations)
+    metadata = Path(args.run) / "metadata.json"
+    iterations = args.iterations
+    if settings and metadata.is_file():
+        iterations = json.loads(metadata.read_text(encoding="utf-8"))["arguments"].get("iterations", iterations)
+    pending = latest_resume(args.run, iterations)
     if pending is not None:
-        decision = ask(args.run, pending, args.iterations)
+        decision = ask(args.run, pending, iterations)
         if decision == "cancel":
             return None
         if decision == "resume":
