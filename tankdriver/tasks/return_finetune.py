@@ -58,11 +58,14 @@ def train(args):
         quality=score(metrics,baseline)
         if quality>best:
             chosen,best=latest,quality
-        (args.run/"selection.json").write_text(json.dumps({
-            "selected":str(chosen.relative_to(args.run)),
-            "latest":str(latest.relative_to(args.run)), "iteration":i, "score":best,
-        },indent=2)+"\n")
+        if chosen is not None:
+            (args.run/"selection.json").write_text(json.dumps({
+                "selected":str(chosen.relative_to(args.run)),
+                "latest":str(latest.relative_to(args.run)), "iteration":i, "score":best,
+            },indent=2)+"\n")
         print(f"Round {i}: {quality}; best {best}",flush=True)
+    if chosen is None:
+        raise RuntimeError("No round reached the selection threshold; nothing to save")
     save_selected(args.run, chosen, chosen.with_suffix(".pt"), "ReturnDriver")
 
 

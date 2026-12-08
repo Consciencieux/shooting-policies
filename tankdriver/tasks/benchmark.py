@@ -95,8 +95,8 @@ def run_benchmark(args, model, baseline=None):
                 initial = provenance.get("initial_run", provenance)
                 training_committed = committed(provenance.get("sources")) and committed(initial.get("sources"))
         conditions = fixed + DODGE
+        baseline_copy = folder / "baseline.onnx"
         if baseline is not None:
-            baseline_copy = folder / "baseline.onnx"
             shutil.copyfile(baseline, baseline_copy)
             reference["baseline"] = {**file_reference(baseline_copy), "path": str(baseline)}
             conditions += matches("champion", baseline_copy)

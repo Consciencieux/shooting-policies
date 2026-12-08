@@ -82,6 +82,7 @@ def rollout(args, dest, scenario, mode, seed, count, model=None, goal=1, pairs=F
             if attempt==2:
                 raise
             print(f"{dest.name}: Godot 未完成采样，重试 {attempt+1}/2",flush=True)
+    raise RuntimeError(f"{dest}: Godot 未完成采样")
 
 
 def completed_rollout(output,samples,mode,job):

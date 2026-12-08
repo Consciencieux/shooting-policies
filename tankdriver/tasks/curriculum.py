@@ -93,6 +93,7 @@ def imitate(model, data, epochs):
     optimizer = torch.optim.AdamW(model.parameters(), lr=.0012)
     weights = torch.tensor([1.55 if i < 6 else 1. for i in range(18)])
     weights[1::2] *= 2.25
+    reported = float("nan")
     for epoch in range(epochs):
         model.train()
         for index in torch.randperm(len(board)).split(512):
@@ -101,8 +102,9 @@ def imitate(model, data, epochs):
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
+            reported = float(loss.detach())
         if (epoch+1) % 4 == 0 or epoch+1 == epochs:
-            print(f"  imitation {epoch+1}/{epochs}: {len(board)} actions, loss={loss.item():.3f}", flush=True)
+            print(f"  imitation {epoch+1}/{epochs}: {len(board)} actions, loss={reported:.3f}", flush=True)
 
 
 def rate(summary, key):

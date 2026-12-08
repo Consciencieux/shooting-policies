@@ -121,6 +121,7 @@ def imitate(model, data, epochs, board=None):
     steps = math.ceil(len(x) / 256)
     if board:
         board.open("模仿预训练", [("fit", "训练批次", f"共 {epochs} 轮", epochs * steps)])
+    epoch_loss = 0.
     try:
         for epoch in range(epochs):
             epoch_loss = 0.
@@ -314,12 +315,13 @@ def main():
             args.matches = explicit_budget[1] if explicit_budget[1] is not None else previous["matches"]
             args.iterations = explicit_budget[0] if explicit_budget[0] is not None else previous["iterations"]
     if not (args.eval_only or args.resume):
-        if args.preset == "standard" and args.init is None:
-            parser.error("--preset standard requires --init with a trained Driver checkpoint")
+        if args.preset == "standard":
+            if args.init is None:
+                parser.error("--preset standard requires --init with a trained Driver checkpoint")
+            if args.archive is None:
+                args.archive = args.init.with_suffix(".onnx")
         if args.preset == "scratch" and args.init is not None:
             parser.error("--preset scratch starts from fresh weights and cannot use --init")
-        if args.preset == "standard" and args.archive is None:
-            args.archive = args.init.with_suffix(".onnx")
     if min(args.iterations, args.matches, args.pairs, args.pairs_per_job, args.workers, args.timeout) <= 0:
         parser.error("Rounds, matches, pairs, workers and timeout must be positive")
     for model_path in (args.init, args.resume, args.archive, args.eval_only, *(args.demo or [])):
