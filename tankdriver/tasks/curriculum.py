@@ -12,8 +12,8 @@ import torch
 import torch.nn.functional as F
 
 from tankdriver.arena import Scenario, evaluate, prepare_game, rollout, stats
-from tankdriver.experiment import (DEFAULT_WORKERS, add_budget, file_reference, record_run,
-                                   save_selected, set_budget, write_json)
+from tankdriver.experiment import (DEFAULT_WORKERS, add_budget, file_reference, record_ppo, record_run,
+                                   save_selected, set_budget)
 from tankdriver.policy import RECORD, export
 from tankdriver.tactics import CombinedDriver, TacticalDriver
 from tankdriver.tasks.train import default_game, default_godot, ppo
@@ -177,7 +177,7 @@ def train_combat(args,model,optimizer,selection):
         folder = out / f"combat-ppo-{i+1}"
         data = sample(args, folder, COMBAT[:4] + history_opponents(history), "ppo",
                       args.seed+40_000+10_000*i, args.matches, history[-1])
-        write_json(folder / "ppo.json", ppo(model, optimizer, data))
+        record_ppo(folder, ppo(model, optimizer, data), args.matches)
         path = save_candidate(model, folder, data[0][0])
         history.append(path)
         score = combat_score(evaluate(args, folder/"selection", path, selection, 8, 4_200_000, goal=3))
@@ -208,7 +208,7 @@ def train_items(args, model, combat_path, combat_data):
         folder = out / f"item-ppo-{i+1}"
         data = sample(args, folder, ITEMS + COMBAT[:3] + history_opponents(history), "ppo",
                       args.seed+190_000+10_000*i, args.matches, history[-1])
-        write_json(folder / "ppo.json", ppo(model, optimizer, data))
+        record_ppo(folder, ppo(model, optimizer, data), args.matches)
         path = save_candidate(model,folder,data[0][0])
         history.append(path)
     selected=select_items(args,combat_path,history[1:])
@@ -236,7 +236,10 @@ def select_items(args,combat_path,candidates):
 def finish(args, combat_path, item_path):
     out=args.run
     selected=save_candidate(combined_policy(combat_path,item_path),out/"combined",torch.zeros(699))
-    save_selected(out, selected, selected.with_suffix(".pt"), "CombinedDriver")
+    combat_rounds = 0 if args.resume_combat else args.combat_rounds
+    ppo_folders = [out / f"combat-ppo-{i + 1}" for i in range(combat_rounds)]
+    ppo_folders.extend(out / f"item-ppo-{i + 1}" for i in range(args.item_rounds))
+    save_selected(out, selected, selected.with_suffix(".pt"), "CombinedDriver", ppo_folders)
 
 
 def main(argv=None):

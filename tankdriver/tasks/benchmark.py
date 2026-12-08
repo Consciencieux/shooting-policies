@@ -6,7 +6,7 @@ import tempfile
 
 from tankdriver.arena import Scenario, evaluate, prepare_game
 from tankdriver.experiment import (TEST_GOAL, TEST_MAX_ROUNDS, TEST_PAIRS, TEST_SECONDS, TEST_SEED,
-                                   environment, file_reference, sources, write_json)
+                                   environment, file_reference, release_budget_met, sources, write_json)
 
 
 MODES = (("classic", False), ("items", True))
@@ -68,6 +68,18 @@ def committed(source):
     return bool(source) and all(entry["commit"] and entry["dirty"] is False for entry in source.values())
 
 
+def benchmark_conditions():
+    return {
+        "seeds": list(range(TEST_SEED, TEST_SEED + TEST_PAIRS)),
+        "swapped_seats": True,
+        "round_seconds": TEST_SECONDS,
+        "goal": TEST_GOAL,
+        "max_rounds": TEST_MAX_ROUNDS,
+        "dodge_seconds": {case.name: case.seconds for case in DODGE},
+        "dodge_survival_seconds": 1,
+    }
+
+
 def run_benchmark(args, model, baseline=None):
     out = args.run / "heldout"
     out.mkdir(parents=True, exist_ok=True)
@@ -87,11 +99,13 @@ def run_benchmark(args, model, baseline=None):
         metadata = model.with_name("metadata.json")
         preset = None
         training_committed = False
+        budget_met = False
         if metadata.is_file():
             reference["training_metadata"] = file_reference(metadata)
             provenance = json.loads(metadata.read_text(encoding="utf-8"))
             if provenance.get("artifacts", {}).get(model.name) == reference["candidate"]["sha256"]:
                 preset = provenance.get("arguments", {}).get("preset")
+                budget_met = release_budget_met(provenance)
                 initial = provenance.get("initial_run", provenance)
                 training_committed = committed(provenance.get("sources")) and committed(initial.get("sources"))
         conditions = fixed + DODGE
@@ -109,15 +123,7 @@ def run_benchmark(args, model, baseline=None):
     passed = all(all(group.values()) for group in checks.values() if group is not None)
     report = {
         **reference,
-        "conditions": {
-            "seeds": list(range(TEST_SEED, TEST_SEED + TEST_PAIRS)),
-            "swapped_seats": True,
-            "round_seconds": TEST_SECONDS,
-            "goal": TEST_GOAL,
-            "max_rounds": TEST_MAX_ROUNDS,
-            "dodge_seconds": {case.name: case.seconds for case in DODGE},
-            "dodge_survival_seconds": 1,
-        },
+        "conditions": benchmark_conditions(),
         "candidate_results": candidate_results,
         "baseline_results": baseline_results,
         "candidate_dodge": dodge_score(candidate_results),
@@ -127,8 +133,9 @@ def run_benchmark(args, model, baseline=None):
         "checks": checks,
         "pass": passed if baseline is not None else None,
         "training_preset": preset,
+        "training_budget_met": budget_met,
         "release_eligible": bool(
-            baseline is not None and passed and preset in ("standard", "scratch")
+            baseline is not None and passed and budget_met
             and training_committed and committed(reference["sources"])
         ),
     }

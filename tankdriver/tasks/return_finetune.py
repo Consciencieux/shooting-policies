@@ -8,8 +8,8 @@ import tempfile
 import torch
 
 from tankdriver.arena import Scenario, evaluate, prepare_game
-from tankdriver.experiment import (DEFAULT_WORKERS, add_budget, file_reference, record_run,
-                                   save_selected, set_budget, write_json)
+from tankdriver.experiment import (DEFAULT_WORKERS, add_budget, file_reference, record_ppo, record_run,
+                                   save_selected, set_budget)
 from tankdriver.self_return import ReturnDriver
 from tankdriver.tactics import TacticalDriver
 from tankdriver.tasks.curriculum import sample, save_candidate
@@ -47,12 +47,14 @@ def train(args):
     print("Before PPO",score(current,baseline),flush=True)
     chosen=None
     best=(False,float("-inf"))
+    ppo_folders: list[Path] = []
     for i in range(1,args.rounds+1):
         folder=args.run/f"iter-{i:03d}"
         matches=tuple(replace(s,name=f"{s.name}-{batch}",self_return_penalty=1) for batch in range(2)
                       for s in scenarios(38,args.guard))
         data=sample(args,folder,matches+(DRILL,),"ppo",args.seed+20_000*i,args.matches,latest)
-        write_json(folder / "ppo.json", ppo(model, optimizer, data))
+        record_ppo(folder, ppo(model, optimizer, data), args.matches)
+        ppo_folders.append(folder)
         latest=save_candidate(model,folder,data[0][0])
         metrics=evaluate(args,folder/"selection",latest,selection,args.selection_pairs,SELECTION_SEED)
         quality=score(metrics,baseline)
@@ -66,7 +68,7 @@ def train(args):
         print(f"Round {i}: {quality}; best {best}",flush=True)
     if chosen is None:
         raise RuntimeError("No round reached the selection threshold; nothing to save")
-    save_selected(args.run, chosen, chosen.with_suffix(".pt"), "ReturnDriver")
+    save_selected(args.run, chosen, chosen.with_suffix(".pt"), "ReturnDriver", ppo_folders)
 
 
 def main():

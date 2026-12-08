@@ -14,8 +14,8 @@ from time import monotonic
 import numpy as np
 import torch
 import torch.nn.functional as F
-from tankdriver.experiment import (DEFAULT_WORKERS, PPO, TEST_PAIRS, add_budget, file_reference, record_run,
-                                   save_selected, set_budget, write_json)
+from tankdriver.experiment import (DEFAULT_WORKERS, PPO, TEST_PAIRS, add_budget, file_reference, record_ppo, record_run,
+                                   save_selected, set_budget)
 from tankdriver.paths import ROOT
 from tankdriver.policy import Driver, RECORD, export
 from tankdriver.progress import Progress, Tally, rollout_detail, run_process
@@ -403,7 +403,7 @@ def main():
         opponent = args.archive if args.archive and iteration % 2 else past[-1]
         data = collect(args, folder, "ppo", history[-1], args.seed + iteration * 40_000,
                        args.matches, opponent, title="采集训练对局")
-        write_json(folder / "ppo.json", ppo(model, optimizer, data, args.board))
+        record_ppo(folder, ppo(model, optimizer, data, args.board), args.matches)
         candidate=folder/"driver.onnx"; export(model,candidate,data[0][0])
         history.append(candidate)
         score = evaluate(args, candidate, SELECTION_SEED, SELECTION_PAIRS, folder / "selection",
@@ -422,7 +422,7 @@ def main():
         torch.save(torch.load(checkpoint, weights_only=True)["model"], weights)
     else:
         weights = out / "best.pt"
-    save_selected(out, selected, weights, "Driver")
+    save_selected(out, selected, weights, "Driver", (path.parent for path in history[1:]))
 
 
 def prepare(args, command, log_path):

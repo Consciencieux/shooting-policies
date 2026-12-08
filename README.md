@@ -78,7 +78,7 @@ uv run --locked python -m tankdriver.tasks.return_finetune --weights path/to/dri
 - 守点和伏击在经典和道具的四组里分别至少 33/64 胜。
 - 混合躲弹存活率至少持平，对同样的固定对手时，经典和道具的每百回合自伤分别不升高。
 
-提供冠军时，任一门槛失败返回退出码 1。省略 `--baseline` 可测固定点位和躲弹，报告用于建立首版基线。报告的 `release_eligible` 同时要求训练和复测都有干净的 Git 来源，且候选来自 `standard` 或 `scratch`。训练和复测在本地生成产物。游戏仓库通过导入 ONNX 使用模型。
+提供冠军时，任一门槛失败返回退出码 1。省略 `--baseline` 可测固定点位和躲弹，报告用于建立首版基线。训练和复测在本地生成产物。游戏仓库通过导入 ONNX 使用模型。
 
 ## 自定义 ONNX
 

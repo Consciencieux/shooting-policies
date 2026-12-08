@@ -1,4 +1,5 @@
 """Shared training budgets and records for model provenance."""
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from hashlib import file_digest
 from importlib.metadata import version
@@ -118,12 +119,51 @@ def record_run(args, entrypoint, *, inputs=None, settings=None):
     if getattr(args, "resume", None) and path.is_file():
         previous = json.loads(path.read_text(encoding="utf-8"))
         config["initial_run"] = previous.get("initial_run", previous)
+        old_args = previous["arguments"]
+        old_archive = previous.get("inputs", {}).get("archive", {})
+        new_archive = config["inputs"].get("archive", {})
+        config["resumed_with_changes"] = (
+            previous.get("resumed_with_changes", False)
+            or any(previous.get(key) != config[key] for key in ("sources", "environment", "ppo", "settings"))
+            or (old_args["seed"], old_args["matches"]) != (args.seed, args.matches)
+            or old_archive.get("sha256") != new_archive.get("sha256")
+        )
     write_json(path, config)
 
 
-def save_selected(run, model, weights, architecture):
+def record_ppo(folder, metrics, matches):
+    write_json(folder / "ppo.json", {**metrics, "matches_per_group": matches})
+
+
+def release_budget_met(metadata):
+    arguments = metadata.get("arguments", {})
+    preset = arguments.get("preset")
+    if preset not in ("standard", "scratch"):
+        return False
+    budget = PRESETS[preset]
+    progress = metadata.get("progress", {})
+    return (
+        arguments.get("matches") == budget.matches
+        and progress.get("ppo_rounds") == budget.rounds
+        and progress.get("matches_per_group") == [budget.matches]
+        and progress.get("sampled_decisions", 0) > 0
+        and progress.get("optimizer_updates", 0) > 0
+        and (not arguments.get("resume") or "initial_run" in metadata)
+        and not metadata.get("resumed_with_changes", False)
+    )
+
+
+def save_selected(run, model, weights, architecture, ppo_folders: Iterable[Path]):
     folder = run / "candidate"
     metadata = json.loads((run / "metadata.json").read_text(encoding="utf-8"))
+    logs = [folder / "ppo.json" for folder in ppo_folders]
+    rounds = [json.loads(path.read_text(encoding="utf-8")) for path in logs if path.is_file()]
+    metadata["progress"] = {
+        "ppo_rounds": len(rounds),
+        "matches_per_group": sorted({row.get("matches_per_group", 0) for row in rounds}),
+        "sampled_decisions": sum(row["sampled_decisions"] for row in rounds),
+        "optimizer_updates": sum(row["optimizer_updates"] for row in rounds),
+    }
     with TemporaryDirectory(prefix=".candidate-", dir=run) as temporary:
         staged = Path(temporary)
         artifacts = {}

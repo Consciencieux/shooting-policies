@@ -9,8 +9,8 @@ import torch
 
 from tankdriver.arena import Scenario, evaluate, prepare_game
 from tankdriver.bank_shots import BankShots
-from tankdriver.experiment import (DEFAULT_WORKERS, add_budget, file_reference, record_run,
-                                   save_selected, set_budget, write_json)
+from tankdriver.experiment import (DEFAULT_WORKERS, add_budget, file_reference, record_ppo, record_run,
+                                   save_selected, set_budget)
 from tankdriver.tactics import CombinedDriver, TacticalDriver
 from tankdriver.tasks.curriculum import sample, save_candidate
 from tankdriver.tasks.train import default_game, default_godot, ppo
@@ -76,12 +76,14 @@ def train(args):
     best = initial
     best_score = (-1.,-1.)
     latest = initial
+    ppo_folders: list[Path] = []
     for iteration in range(1, args.rounds+1):
         folder = args.run/f"iter-{iteration:03d}"
         batch = tuple(replace(s, name=f"{s.name}-{i}") for i in range(2)
                       for s in scenarios(40,args.guard))
         data = sample(args, folder, batch, "ppo", args.seed+iteration*20_000, args.matches, latest)
-        write_json(folder / "ppo.json", ppo(model, optimizer, data))
+        record_ppo(folder, ppo(model, optimizer, data), args.matches)
+        ppo_folders.append(folder)
         latest = save_candidate(model,folder,data[0][0])
         report = evaluate(args,folder/"selection",latest,selection,args.selection_pairs,SELECTION_SEED)
         current = score(report)
@@ -94,7 +96,7 @@ def train(args):
         print(f"Round {iteration}: {current}; best {best_score}", flush=True)
         if best_score[0]>=args.target and iteration>=args.min_rounds:
             break
-    save_selected(args.run, best, best.with_suffix(".pt"), type(model).__name__)
+    save_selected(args.run, best, best.with_suffix(".pt"), type(model).__name__, ppo_folders)
 
 
 def main():
