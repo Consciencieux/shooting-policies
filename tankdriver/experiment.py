@@ -49,7 +49,7 @@ class PPOSettings:
 PPO = PPOSettings()
 
 
-def add_budget(parser, presets=tuple(PRESETS), *, default="standard"):
+def add_budget(parser, presets=tuple(PRESETS), *, default=None):
     parser.add_argument("--preset", choices=presets, default=default)
     parser.add_argument("--matches", type=int, help="Override the number of matches per rollout group")
 
@@ -153,7 +153,7 @@ def release_budget_met(metadata):
     )
 
 
-def save_selected(run, model, weights, architecture, ppo_folders: Iterable[Path]):
+def save_selected(run, model, weights, architecture, ppo_folders: Iterable[Path], *, training_baseline=None):
     folder = run / "candidate"
     metadata = json.loads((run / "metadata.json").read_text(encoding="utf-8"))
     logs = [folder / "ppo.json" for folder in ppo_folders]
@@ -176,6 +176,8 @@ def save_selected(run, model, weights, architecture, ppo_folders: Iterable[Path]
             "selected": str(model.relative_to(run)),
             "artifacts": artifacts,
         })
+        if training_baseline is not None:
+            metadata["training_baseline"] = training_baseline
         write_json(staged / "metadata.json", metadata)
         folder.mkdir(exist_ok=True)
         for name in (*artifacts, "metadata.json"):

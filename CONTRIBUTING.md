@@ -8,7 +8,7 @@
 
 ## 目录职责与修改边界
 
-- `tankdriver/tasks/`：所有独立任务入口（`train.py`、`curriculum.py`、`guard_finetune.py`、`return_finetune.py`、`benchmark.py`、`release.py`）。新增或调整训练参数须复用 `tankdriver/experiment.py` 的预算与 `metadata.json` 记录机制。
+- `tankdriver/tasks/`：所有独立任务入口（`train.py`、`benchmark.py`、`release.py`）。新增或调整训练参数须复用 `tankdriver/experiment.py` 的预算与 `metadata.json` 记录机制。
 - `tankdriver/policy.py` 与 `godot/`：涉及 `board` 观测或 `actions` 动作定义变更时，必须同步更新 [ONNX 模型合约](docs/ONNX_CONTRACT.md) 并核对游戏侧 `BoardObservation.cs`。
 - `AGENTS.md` 与 `docs/`：硬性仓库约定与发版底线放在 `AGENTS.md`，具体操作说明放在 `docs/`，避免重复维护同一份规则。
 

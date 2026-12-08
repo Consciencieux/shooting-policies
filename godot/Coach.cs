@@ -14,7 +14,8 @@ internal sealed class Coach(MatchController match, Tank self)
     {
         float cos = board[10], sin = board[11];
         int turn = Mathf.Abs(sin) > .055f || cos < 0 ? (sin >= 0 ? 1 : -1) : 0;
-        return Command(0, turn, cos > .995f && board[13] > .5f && board[1] < .13f && board[2] < 1);
+        float alignment = board[2] >= .59f ? .998f : .995f;
+        return Command(0, turn, cos > alignment && board[13] > .5f && board[1] < .13f && board[2] < 1);
     }
 
     private void Trace(Vector2 start, Vector2 direction, float length, List<Flight> output)
@@ -210,9 +211,12 @@ internal sealed class Coach(MatchController match, Tank self)
             return Command(0, bankTurn.Value, board[1] < .13f && self.InFlight < Rules.Capacity);
         int target = seek ? 22 : visible ? 10 : 14;
         float angle = Mathf.Atan2(board[target + 1], board[target]);
-        int direction = Mathf.Abs(angle) > TurnTolerance ? Math.Sign(angle) : 0;
+        float turnTolerance = board[2] >= .59f ? .06f : TurnTolerance;
+        int direction = Mathf.Abs(angle) > turnTolerance ? Math.Sign(angle) : 0;
         bool loaded = board[1] < .13f && self.InFlight < Rules.Capacity;
-        bool fire = !seek && distance < 540 && loaded && ShouldFire(self.Rotation + direction * Mathf.DegToRad(3), enemy);
+        bool fire = !seek && distance < 540 && loaded &&
+                    (board[2] < .59f || Mathf.Abs(angle) < .06f) &&
+                    ShouldFire(self.Rotation + direction * Mathf.DegToRad(3), enemy);
         if (visible && !seek)
         {
             float hostileAngle = Mathf.Abs(enemy.Facing.AngleTo(-offset));

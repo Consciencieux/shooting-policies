@@ -27,10 +27,6 @@
 ```
 
 - 接力训练默认会把 `--init` 同目录的 `driver.onnx` 纳入对手池并与历史快照轮换，也可通过 `--archive` 显式指定固定对手。
-- 若需单独运行专项训练，可通过模块方式调用：
-  - 两阶段课程：`./train.sh --curriculum --preset scratch --run runs/guard-and-items`
-  - 静止守点续训：`uv run --locked python -m tankdriver.tasks.guard_finetune --weights path/to/driver.pt --run runs/guard-tuning`
-  - 自身反弹弹续训：`uv run --locked python -m tankdriver.tasks.return_finetune --weights path/to/driver.pt --previous path/to/driver.onnx --run runs/return-tuning`
 - 快速对阵游戏电脑（结果写入 `diagnostic/`）：可通过 `--eval-only`、`--players`、`--pairs` 调整。
 
 ## 过程与溯源记录

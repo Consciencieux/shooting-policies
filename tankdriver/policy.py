@@ -7,7 +7,7 @@ from torch import nn
 
 WIDTH, ACTIONS = 699, 18
 CONTRACT = "tank-trouble.board699.actions18"
-RECORD = np.dtype([("board", "<f4", WIDTH), ("action", "<i4"), ("reward", "<i4"), ("end", "<i4")])
+RECORD = np.dtype([("board", "<f4", WIDTH), ("action", "<i4"), ("reward", "<f4"), ("end", "<i4")])
 
 
 class Driver(nn.Module):

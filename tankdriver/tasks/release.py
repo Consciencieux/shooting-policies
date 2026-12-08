@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+from urllib.parse import urlparse
 
 from tankdriver.experiment import TEST_PAIRS, file_reference, release_budget_met, write_json
 from tankdriver.paths import ROOT
@@ -12,7 +13,25 @@ from tankdriver.tasks.benchmark import (
     DODGE, FIXED_OPPONENTS, benchmark_conditions, committed, matches, qualify,
 )
 
-REPOSITORY = "Consciencieux/shooting-policies"
+def repository_from_origin(override=None):
+    if override:
+        return override
+    origin = subprocess.check_output(
+        ["git", "remote", "get-url", "origin"], cwd=ROOT, text=True,
+    ).strip()
+    if "://" in origin:
+        parsed = urlparse(origin)
+        host, path = parsed.hostname, parsed.path
+    else:
+        host_path = origin.rsplit(":", 1)
+        if len(host_path) != 2:
+            raise ValueError(f"Cannot parse GitHub origin URL: {origin}")
+        host = host_path[0].rsplit("@", 1)[-1]
+        path = host_path[1]
+    parts = [part for part in path.removesuffix(".git").split("/") if part]
+    if host != "github.com" or len(parts) != 2:
+        raise ValueError(f"Origin must identify a GitHub owner/repository: {origin}")
+    return f"{parts[0]}/{parts[1]}"
 
 
 def tag_commit(tag):
@@ -25,8 +44,8 @@ def tag_commit(tag):
     return result.stdout.strip()
 
 
-def current_champion(tag, temporary):
-    command = ["gh", "release", "list", "--repo", REPOSITORY,
+def current_champion(tag, temporary, repository):
+    command = ["gh", "release", "list", "--repo", repository,
                "--exclude-drafts", "--exclude-pre-releases", "--json", "tagName,isLatest"]
     releases = json.loads(subprocess.check_output(command, text=True))
     if any(release["tagName"] == tag for release in releases):
@@ -38,7 +57,7 @@ def current_champion(tag, temporary):
         raise ValueError("GitHub did not return a unique latest formal release")
     champion_dir = temporary / "champion"
     champion_dir.mkdir()
-    subprocess.run(["gh", "release", "download", latest[0], "--repo", REPOSITORY,
+    subprocess.run(["gh", "release", "download", latest[0], "--repo", repository,
                     "--pattern", "driver.onnx", "--dir", str(champion_dir)], check=True)
     return {"tag": latest[0], "sha256": file_reference(champion_dir / "driver.onnx")["sha256"]}
 
@@ -77,7 +96,7 @@ def check_report(report, metadata, artifacts, training_metadata_hash, champion):
         check_scenarios(candidate, baseline_scenarios + matches("champion"))
         check_scenarios(baseline, baseline_scenarios)
 
-    gates = qualify(candidate, baseline)
+    gates = qualify(candidate, baseline, report.get("training_start_dodge"))
     if not (report.get("pass") is True and all(all(group.values()) for group in gates.values() if group)):
         raise ValueError("The candidate did not clear the release benchmark")
     if not release_budget_met(metadata) or report.get("release_eligible") is not True:
@@ -127,7 +146,7 @@ def format_notes(tag, metadata, report, champion):
     return "\n".join(lines) + "\n"
 
 
-def prepare_release(candidate, summary, tag, output):
+def prepare_release(candidate, summary, tag, output, repo=None):
     if output.exists():
         raise ValueError(f"The release output already exists: {output}")
     target_commit = tag_commit(tag)
@@ -152,7 +171,8 @@ def prepare_release(candidate, summary, tag, output):
         if metadata.get("artifacts") != artifacts:
             raise ValueError("The checkpoint or ONNX does not match its training metadata")
 
-        champion = current_champion(tag, temporary)
+        repository = repository_from_origin(repo)
+        champion = current_champion(tag, temporary, repository)
         check_report(report, metadata, artifacts, file_reference(metadata_path)["sha256"], champion)
         report["release"] = {"tag": tag, "training_commit": training_commit, "champion": champion}
         write_json(package / "summary.json", report)
@@ -161,7 +181,7 @@ def prepare_release(candidate, summary, tag, output):
 
     print(f"发布包    {output}")
     print(f"训练提交  {training_commit}（{tag}）")
-    print(f"发布命令  gh release create {tag} --repo {REPOSITORY} --verify-tag "
+    print(f"发布命令  gh release create {tag} --repo {repository} --verify-tag "
           f"--notes-file {output / 'RELEASE_NOTES.md'} "
           f"{output / 'driver.onnx'} {output / 'driver.pt'} {output / 'metadata.json'} {output / 'summary.json'}")
     return output
@@ -173,10 +193,11 @@ def main():
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--summary", type=Path, required=True)
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--repo", help="GitHub owner/repository (defaults to the origin remote)")
     args = parser.parse_args()
     try:
         output = args.out or ROOT / "runs" / "release" / args.tag
-        prepare_release(args.candidate, args.summary, args.tag, output)
+        prepare_release(args.candidate, args.summary, args.tag, output, args.repo)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
 

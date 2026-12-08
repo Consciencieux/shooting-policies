@@ -2,13 +2,12 @@
 setlocal
 pushd "%~dp0" || exit /b 1
 
-set "CHOOSE=--choose"
-echo %* | findstr /i /c:"--preset" /c:"--benchmark" /c:"--curriculum" /c:"--resume" /c:"--eval-only" /c:"--init" /c:"--demo" /c:"--iterations" /c:"--matches" /c:"--players" /c:"--hide-items" /c:"--pairs" /c:"--pairs-per-job" >nul
-if not errorlevel 1 set "CHOOSE="
+set "CHOOSE="
+if "%~1"=="" set "CHOOSE=--choose"
 
 where uv >nul 2>&1
 if errorlevel 1 goto fallback
-uv run --locked python -m tankdriver.tasks.train --prepare-game %CHOOSE% %*
+uv run --locked python -m tankdriver.tasks.train %CHOOSE% %*
 goto done
 
 :fallback
@@ -31,7 +30,7 @@ if errorlevel 1 goto done
 :install
 ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
 if errorlevel 1 goto done
-".venv\Scripts\python.exe" -m tankdriver.tasks.train --prepare-game %CHOOSE% %*
+".venv\Scripts\python.exe" -m tankdriver.tasks.train %CHOOSE% %*
 
 :done
 set "result=%errorlevel%"

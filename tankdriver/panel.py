@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from tankdriver.experiment import PRESETS, set_budget
-from tankdriver.paths import MODELS
+from tankdriver.paths import MODELS, RUNS
 from tankdriver.progress import text_width
 
 
@@ -24,6 +24,7 @@ VALUE_LABELS = {
     "train": "训练模型",
     "eval": "快速测试现有模型",
     "quick": "冒烟",
+    "standard": "接力训练",
     "scratch": "从零重训",
 }
 UNITS = {"players": "台", "pairs": "张"}
@@ -42,7 +43,9 @@ def choices(key, *, has_model, current=None):
             values.append("eval")
         return values
     if key == "preset":
-        return ["quick", "scratch"]
+        return ["quick", "standard", "scratch"]
+    if key == "model":
+        return [str(path) for path, _label in available_models()]
     values = list(TEST_OPTIONS[key])
     if current is not None and str(current) not in values:
         values.append(str(current))
@@ -57,11 +60,14 @@ def options(key, selected, *, has_model):
     if key == "preset":
         return [(value, f"{VALUE_LABELS[value]}（{PRESETS[value].rounds} 轮／每组 {PRESETS[value].matches} 场）")
                 for value in values]
+    if key == "model":
+        labels = {str(path): label for path, label in available_models()}
+        return [(value, labels[value]) for value in values]
     return [(value, f"{value} {UNITS[key]}") for value in values]
 
 
 def rows_for(selected, *, has_model):
-    order = ["task", "preset"] if selected["task"] == "train" else ["task", "players", "pairs"]
+    order = ["task", "preset"] if selected["task"] == "train" else ["task", "model", "players", "pairs"]
     return [
         key for key in order
         if len(choices(key, has_model=has_model, current=selected.get(key))) > 1
@@ -76,6 +82,10 @@ def keep_valid(selected, *, has_model):
         values = choices(key, has_model=has_model, current=selected[key])
         if selected[key] not in values:
             selected[key] = values[0]
+    if has_model:
+        models = choices("model", has_model=True)
+        if selected.get("model") not in models:
+            selected["model"] = models[0]
     return selected
 
 
@@ -83,43 +93,50 @@ def selection_from(args, *, has_model):
     selected = {
         "task": "train",
         "players": str(args.players),
-        "preset": args.preset if args.preset in ("quick", "scratch") else "scratch",
+        "preset": args.preset if args.preset in PRESETS else "scratch",
         "pairs": str(args.pairs),
+        "model": str(eval_driver(args.run)) if model_ready(args.run) else "",
     }
     return keep_valid(selected, has_model=has_model)
 
 
-def published_driver(run):
-    run = Path(run)
-    root = MODELS
-    pointer = run / "published"
-    if pointer.is_file():
-        name = pointer.read_text(encoding="utf-8").strip()
-        if name:
-            return root / name / "driver.onnx"
-    return root / run.name / "driver.onnx"
+def available_models():
+    found = []
+    seen = set()
+    sources = (
+        (RUNS.glob("*/candidate/driver.onnx"), "候选"),
+        (MODELS.glob("*/driver.onnx"), "已验收"),
+    )
+    for paths, label in sources:
+        for path in paths:
+            resolved = path.resolve()
+            if resolved in seen or not path.is_file():
+                continue
+            seen.add(resolved)
+            folder = path.parent.parent.name if label == "候选" else path.parent.name
+            found.append((resolved, f"{label} · {folder}"))
+    return sorted(found, key=lambda row: row[0].stat().st_mtime, reverse=True)
 
 
 def model_ready(run):
-    run = Path(run)
-    return eval_driver(run).is_file()
+    return bool(available_models())
 
 
 def eval_driver(run):
     candidate = Path(run) / "candidate" / "driver.onnx"
     if candidate.is_file():
         return candidate
-    published = published_driver(run)
-    if published.is_file():
-        return published
-    return Path(run) / "warm.onnx"
+    models = available_models()
+    if models:
+        return models[0][0]
+    return Path(run) / "candidate" / "driver.onnx"
 
 
 def apply(args, selected):
     args.players = int(selected["players"])
     args.pairs = int(selected["pairs"])
     if selected["task"] == "eval":
-        args.eval_only = eval_driver(args.run)
+        args.eval_only = Path(selected["model"])
         return args
     args.preset = selected["preset"]
     args.matches = args.iterations = None
@@ -131,7 +148,7 @@ def latest_resume(run, iterations):
     if not Path(run).is_dir():
         return None
     found = []
-    for path in Path(run).glob("iter-*/resume.pt"):
+    for path in Path(run).glob("candidate/work/iter-*/resume.pt"):
         number = path.parent.name.removeprefix("iter-")
         if number.isdigit():
             found.append((int(number), path))
@@ -146,9 +163,11 @@ def latest_resume(run, iterations):
 def frame(selected, rows, cursor, run, has_model):
     lines = ["", "  Tank Trouble 坦克 AI 训练", f"  输出目录  {run}"]
     if selected["task"] == "eval":
-        lines.append(f"  测试模型  {eval_driver(run)}")
+        selected_model = selected.get("model") or str(eval_driver(run))
+        label = next((label for path, label in available_models() if str(path) == selected_model), selected_model)
+        lines.append(f"  测试模型  {label}")
     elif has_model:
-        lines.append("  重新训练会覆盖本目录的热身模型、已保存轮次和候选。")
+        lines.append("  重新训练会覆盖本目录的候选与过程数据。")
     lines.append("")
     label_width = max((text_width(LABELS[key]) for key in rows), default=0)
     for index, key in enumerate(rows):
