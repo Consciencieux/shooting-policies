@@ -62,7 +62,10 @@ def load_samples(paths):
     records = np.concatenate([np.fromfile(path, dtype=RECORD) for path in paths])
     if not len(records):
         raise RuntimeError("Training received no decisions")
-    return tuple(torch.from_numpy(records[name].copy()) for name in RECORD.names)
+    names = RECORD.names
+    if names is None:
+        raise RuntimeError("Training record layout is missing field names")
+    return tuple(torch.from_numpy(records[name].copy()) for name in names)
 
 
 def concatenate(*datasets):
@@ -464,6 +467,7 @@ def train(args, parser):
     optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
     warm = work / "warm.onnx"
     warm_weights = work / "warm.pt"
+    start = 1
 
     if args.resume:
         state = torch.load(args.resume, weights_only=True)
@@ -493,11 +497,10 @@ def train(args, parser):
             )
             combined = concatenate(demonstrations, *corrections.values())
             imitate(model, combined, IMITATION_EPOCHS[1], args.board)
+            export(model, warm, demonstrations[0][0])
 
         if args.init:
             export(model, warm, torch.zeros(699))
-        else:
-            export(model, warm, demonstrations[0][0])
         torch.save(model.state_dict(), warm_weights)
         history = [warm]
         baseline_report = evaluate_selection(
@@ -508,7 +511,6 @@ def train(args, parser):
         selected = warm
         report_rank("start", baseline_report, best_rank, selected.relative_to(args.run), 0.)
 
-    start = 1 if not args.resume else start
     for iteration in range(start, args.iterations + 1):
         started = monotonic()
         print(f"\n── 第 {iteration}/{args.iterations} 轮训练 ──", flush=True)

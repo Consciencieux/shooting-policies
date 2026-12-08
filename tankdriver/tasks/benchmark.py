@@ -109,6 +109,7 @@ def run_benchmark(args, model, baseline=None):
         training_committed = False
         budget_met = False
         training_start_dodge = None
+        provenance = None
         if metadata.is_file():
             reference["training_metadata"] = file_reference(metadata)
             provenance = json.loads(metadata.read_text(encoding="utf-8"))
@@ -154,7 +155,7 @@ def run_benchmark(args, model, baseline=None):
     write_json(summary_path, report)
     promoted = None
     if passed and (budget_met or report["release_eligible"]):
-        promoted = promote_model(model, args, provenance if metadata.is_file() else None, summary_path)
+        promoted = promote_model(model, args, provenance, summary_path)
     if promoted:
         report["promoted"] = str(promoted)
         write_json(summary_path, report)
