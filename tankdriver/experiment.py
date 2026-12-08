@@ -9,7 +9,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from policy import CONTRACT
+from tankdriver.paths import ROOT
+from tankdriver.policy import CONTRACT
 
 
 @dataclass(frozen=True)
@@ -85,7 +86,7 @@ def git_source(root):
 
 
 def sources(game):
-    return {"training": git_source(Path(__file__).resolve().parent), "game": git_source(game)}
+    return {"training": git_source(ROOT), "game": git_source(game)}
 
 
 def environment(args):

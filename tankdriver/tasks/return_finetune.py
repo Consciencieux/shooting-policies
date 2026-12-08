@@ -7,14 +7,14 @@ import tempfile
 
 import torch
 
-from arena import Scenario, evaluate, prepare_game
-from curriculum import sample, save_candidate
-from experiment import (DEFAULT_WORKERS, add_budget, file_reference, record_run,
-                        save_selected, set_budget, write_json)
-from guard_finetune import DuelDriver, scenarios
-from self_return import ReturnDriver
-from tactics import TacticalDriver
-from train import default_game, default_godot, ppo
+from tankdriver.arena import Scenario, evaluate, prepare_game
+from tankdriver.experiment import (DEFAULT_WORKERS, add_budget, file_reference, record_run,
+                                   save_selected, set_budget, write_json)
+from tankdriver.self_return import ReturnDriver
+from tankdriver.tactics import TacticalDriver
+from tankdriver.tasks.curriculum import sample, save_candidate
+from tankdriver.tasks.guard_finetune import DuelDriver, scenarios
+from tankdriver.tasks.train import default_game, default_godot, ppo
 
 SELECTION_SEED = 14_420_000
 DRILL = Scenario("self-return","idle",drill="self-return",seconds=2)
@@ -67,7 +67,7 @@ def train(args):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__)
+    p=argparse.ArgumentParser(prog="return_finetune",description=__doc__)
     p.add_argument("--weights", type=Path, required=True)
     p.add_argument("--previous", type=Path, required=True, help="Reference ONNX for selection")
     p.add_argument("--run",type=Path,required=True)

@@ -5,8 +5,9 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
-from experiment import PRESETS, set_budget
-from progress import text_width
+from tankdriver.experiment import PRESETS, set_budget
+from tankdriver.paths import MODELS
+from tankdriver.progress import text_width
 
 
 TEST_OPTIONS = {
@@ -90,7 +91,7 @@ def selection_from(args, *, has_model):
 
 def published_driver(run):
     run = Path(run)
-    root = Path(__file__).resolve().parent / "models"
+    root = MODELS
     pointer = run / "published"
     if pointer.is_file():
         name = pointer.read_text(encoding="utf-8").strip()

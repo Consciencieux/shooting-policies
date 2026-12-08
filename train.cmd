@@ -8,7 +8,7 @@ if not errorlevel 1 set "CHOOSE="
 
 where uv >nul 2>&1
 if errorlevel 1 goto fallback
-uv run --locked python train.py --prepare-game %CHOOSE% %*
+uv run --locked python -m tankdriver.tasks.train --prepare-game %CHOOSE% %*
 goto done
 
 :fallback
@@ -31,7 +31,7 @@ if errorlevel 1 goto done
 :install
 ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
 if errorlevel 1 goto done
-".venv\Scripts\python.exe" train.py --prepare-game %CHOOSE% %*
+".venv\Scripts\python.exe" -m tankdriver.tasks.train --prepare-game %CHOOSE% %*
 
 :done
 set "result=%errorlevel%"

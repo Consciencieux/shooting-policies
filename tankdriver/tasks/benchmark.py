@@ -4,9 +4,9 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from arena import Scenario, evaluate, prepare_game
-from experiment import (TEST_GOAL, TEST_MAX_ROUNDS, TEST_PAIRS, TEST_SECONDS, TEST_SEED, environment,
-                        file_reference, sources, write_json)
+from tankdriver.arena import Scenario, evaluate, prepare_game
+from tankdriver.experiment import (TEST_GOAL, TEST_MAX_ROUNDS, TEST_PAIRS, TEST_SECONDS, TEST_SEED,
+                                   environment, file_reference, sources, write_json)
 
 
 MODES = (("classic", False), ("items", True))

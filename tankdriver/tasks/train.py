@@ -14,10 +14,11 @@ from time import monotonic
 import numpy as np
 import torch
 import torch.nn.functional as F
-from experiment import (DEFAULT_WORKERS, PPO, TEST_PAIRS, add_budget, file_reference, record_run,
-                        save_selected, set_budget, write_json)
-from policy import Driver, RECORD, export
-from progress import Progress, Tally, rollout_detail, run_process
+from tankdriver.experiment import (DEFAULT_WORKERS, PPO, TEST_PAIRS, add_budget, file_reference, record_run,
+                                   save_selected, set_budget, write_json)
+from tankdriver.paths import ROOT
+from tankdriver.policy import Driver, RECORD, export
+from tankdriver.progress import Progress, Tally, rollout_detail, run_process
 
 
 LEARNING_RATE = .00018
@@ -235,7 +236,7 @@ def evaluate(args, path, seed, pairs, folder, players=2, title="本轮效果测�
 def default_game():
     if os.getenv("GAME"):
         return Path(os.environ["GAME"])
-    parent = Path(__file__).resolve().parent.parent
+    parent = ROOT.parent
     sibling = parent / "Tank-Trouble"
     if (sibling / "TankGame.csproj").is_file():
         return sibling
@@ -253,7 +254,7 @@ def default_godot():
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(prog="train")
     parser.add_argument("--game", type=Path, default=default_game())
     parser.add_argument("--godot", default=default_godot())
     parser.add_argument("--run", type=Path, default=Path("runs/pilot"))
@@ -294,12 +295,12 @@ def main():
             parser.error("--workers and --timeout must be positive")
         if not (args.game / "TankGame.csproj").is_file():
             parser.error(f"Tank Trouble source not found in {args.game}. Set --game.")
-        from benchmark import run_benchmark
+        from tankdriver.tasks.benchmark import run_benchmark
         raise SystemExit(0 if run_benchmark(args, args.benchmark, args.baseline) else 1)
     if args.hide_items and not args.eval_only:
         parser.error("--hide-items requires --eval-only")
     if not (args.resume or args.eval_only or args.init or args.demo):
-        from panel import choose, latest_resume
+        from tankdriver.panel import choose, latest_resume
         if args.choose or latest_resume(args.run, args.iterations) is not None:
             if choose(args, settings=args.choose) is None:
                 print("已取消。")
@@ -433,7 +434,7 @@ def prepare(args, command, log_path):
 
 if __name__ == "__main__":
     if "--curriculum" in sys.argv[1:]:
-        from curriculum import main as run_curriculum
+        from tankdriver.tasks.curriculum import main as run_curriculum
         launcher_flags = {"--curriculum", "--choose", "--prepare-game"}
         run_curriculum([arg for arg in sys.argv[1:] if arg not in launcher_flags])
     else:

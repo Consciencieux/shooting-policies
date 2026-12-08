@@ -7,13 +7,13 @@ import tempfile
 
 import torch
 
-from bank_shots import BankShots
-from arena import Scenario, evaluate, prepare_game
-from curriculum import sample, save_candidate
-from experiment import (DEFAULT_WORKERS, add_budget, file_reference, record_run,
-                        save_selected, set_budget, write_json)
-from tactics import CombinedDriver, TacticalDriver
-from train import default_game, default_godot, ppo
+from tankdriver.arena import Scenario, evaluate, prepare_game
+from tankdriver.bank_shots import BankShots
+from tankdriver.experiment import (DEFAULT_WORKERS, add_budget, file_reference, record_run,
+                                   save_selected, set_budget, write_json)
+from tankdriver.tactics import CombinedDriver, TacticalDriver
+from tankdriver.tasks.curriculum import sample, save_candidate
+from tankdriver.tasks.train import default_game, default_godot, ppo
 
 SELECTION_SEED = 12_420_000
 
@@ -98,7 +98,7 @@ def train(args):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(prog="guard_finetune", description=__doc__)
     p.add_argument("--weights", required=True, type=Path)
     p.add_argument("--run", required=True, type=Path)
     p.add_argument("--game", type=Path, default=default_game())

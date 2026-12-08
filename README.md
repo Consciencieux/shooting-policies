@@ -23,14 +23,42 @@
 
 脚本会寻找同级的 `Tank-Trouble`，也支持训练仓库在 `Documents/Research/`、游戏在 `Documents/Development/` 的布局。其他位置可传 `--game`、`--godot`，或设置 `GAME`、`GODOT`。
 
+## 仓库结构
+
+根目录只放启动脚本、依赖配置、文档，以及要给游戏用的训练场景。
+
+```text
+train.sh, train.cmd     准备运行环境并调用训练任务
+godot/                  注入游戏临时副本的训练场景和 C# 规则
+tankdriver/             训练器
+  paths.py              仓库根、models 和 godot 的位置
+  policy.py             网络、样本记录和 ONNX 导出
+  experiment.py         档位预算、运行记录和模型来源
+  arena.py              在游戏副本里跑对局并计分
+  progress.py           终端进度
+  panel.py              不带参数时的选择面板
+  tactics.py            组合策略
+  bank_shots.py         反弹弹几何
+  self_return.py        自身回弹预测
+  tasks/                可以直接运行的任务
+    train.py            主训练、冒烟测试和旧模型评测
+    curriculum.py       两阶段躲弹与道具课程
+    benchmark.py        固定留出地图的正式复测
+    guard_finetune.py   静止守点续训
+    return_finetune.py  自身反弹弹续训
+models/, runs/          模型和训练产物，Git 忽略
+```
+
+单独运行某个任务用 `uv run --locked python -m tankdriver.tasks.<任务>`，例如 `tankdriver.tasks.benchmark`。
+
 ### 专项训练
 
 `--curriculum` 分两个阶段练躲弹、反蹲守和道具选择，两阶段各占档位的一半 PPO 轮数。`--resume-combat` 适用于已有对战阶段权重的接力。`guard_finetune.py` 从现有权重开始练静止守点，`return_finetune.py` 续训躲自己的反弹弹。两个续训脚本支持 `quick` 和 `standard`。
 
 ```sh
 ./train.sh --curriculum --preset scratch --run runs/guard-and-items
-uv run --locked python guard_finetune.py --weights path/to/driver.pt --run runs/guard-tuning
-uv run --locked python return_finetune.py --weights path/to/driver.pt --previous path/to/driver.onnx --run runs/return-tuning
+uv run --locked python -m tankdriver.tasks.guard_finetune --weights path/to/driver.pt --run runs/guard-tuning
+uv run --locked python -m tankdriver.tasks.return_finetune --weights path/to/driver.pt --previous path/to/driver.onnx --run runs/return-tuning
 ```
 
 代码内的奖励、网络和阶段任务由各训练方法定义。可以显式覆盖 `--matches`、`--iterations` 或专项轮数做实验。每轮的 `ppo.json` 保存实际使用的决策步数和优化器更新数。训练开始时，`metadata.json` 记录两个仓库的提交和工作区状态、环境版本、实际参数以及外部权重的 SHA-256。选模结果附到 `candidate/metadata.json`，同目录的 `driver.pt` 和 `driver.onnx` 对应同一候选。

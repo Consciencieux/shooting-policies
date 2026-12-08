@@ -11,12 +11,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from arena import Scenario, evaluate, prepare_game, rollout, stats
-from experiment import (DEFAULT_WORKERS, add_budget, file_reference, record_run,
-                        save_selected, set_budget, write_json)
-from policy import RECORD, export
-from tactics import CombinedDriver, TacticalDriver
-from train import default_game, default_godot, ppo
+from tankdriver.arena import Scenario, evaluate, prepare_game, rollout, stats
+from tankdriver.experiment import (DEFAULT_WORKERS, add_budget, file_reference, record_run,
+                                   save_selected, set_budget, write_json)
+from tankdriver.policy import RECORD, export
+from tankdriver.tactics import CombinedDriver, TacticalDriver
+from tankdriver.tasks.train import default_game, default_godot, ppo
 
 
 COMBAT = (
@@ -238,7 +238,7 @@ def finish(args, combat_path, item_path):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="curriculum", description=__doc__)
     parser.add_argument("--game", type=Path, default=default_game())
     parser.add_argument("--godot", default=default_godot())
     parser.add_argument("--run", type=Path, default=Path("runs/guard-and-items"))

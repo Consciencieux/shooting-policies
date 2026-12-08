@@ -21,3 +21,6 @@ explicit = true
 name = "pypi"
 url = "https://pypi.org/simple"
 default = true
+
+[tool.uv]
+package = false

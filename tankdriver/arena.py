@@ -9,8 +9,9 @@ import subprocess
 
 import numpy as np
 
-from experiment import TEST_GOAL, TEST_MAX_ROUNDS
-from policy import RECORD
+from tankdriver.experiment import TEST_GOAL, TEST_MAX_ROUNDS
+from tankdriver.paths import GODOT
+from tankdriver.policy import RECORD
 
 
 @dataclass(frozen=True)
@@ -28,7 +29,7 @@ class Scenario:
 def prepare_game(godot, source, staged, logs):
     ignore = shutil.ignore_patterns(".git", ".godot", "dist", ".workbuddy", "bin", "obj", ".DS_Store")
     shutil.copytree(source, staged, ignore=ignore)
-    for file in (Path(__file__).parent / "godot").iterdir():
+    for file in GODOT.iterdir():
         shutil.copy2(file, staged / "training" / file.name)
     controller = staged / "src" / "MatchController.cs"
     text = controller.read_text(encoding="utf-8")

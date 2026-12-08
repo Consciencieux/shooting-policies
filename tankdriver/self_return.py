@@ -3,7 +3,7 @@ import math
 
 import torch
 
-from guard_finetune import BankDuel
+from tankdriver.tasks.guard_finetune import BankDuel
 
 
 class ReturnDriver(BankDuel):
