@@ -1,4 +1,4 @@
-"""Collect real Godot rounds, warm-start, and iterate PPO with archived opponents."""
+"""Train one Driver policy from demonstrations and balanced PPO rollouts."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -6,7 +6,6 @@ import math
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 from time import monotonic
@@ -14,234 +13,39 @@ from time import monotonic
 import numpy as np
 import torch
 import torch.nn.functional as F
-from tankdriver.experiment import (DEFAULT_WORKERS, PPO, TEST_PAIRS, add_budget, file_reference, record_ppo, record_run,
-                                   save_selected, set_budget)
+
+from tankdriver.arena import Scenario, evaluate, evaluate_builtin, prepare_game, rollout
+from tankdriver.experiment import (
+    DEFAULT_WORKERS, PPO, add_budget, file_reference, record_ppo, record_run,
+    save_selected, set_budget,
+)
 from tankdriver.paths import ROOT
 from tankdriver.policy import Driver, RECORD, export
-from tankdriver.progress import Progress, Tally, rollout_detail, run_process
+from tankdriver.progress import Progress, Tally
 
 
 LEARNING_RATE = .00018
 IMITATION_EPOCHS = (16, 12)
 SELECTION_SEED = 4_000_000
 SELECTION_PAIRS = 8
-
-
-def rollout(args, dest, mode, model, seed, matches, index=0, opponent=None, items=True, players=2,
-            goal=1, difficulty=2, paired=False, on_progress=None, on_retry=None):
-    dest = dest.resolve()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    job = dict(Mode=mode, Output=str(dest), Model=str(model or ""), Opponent=str(opponent or ""),
-               Seed=seed, Matches=matches, Size=-1, Players=players, Goal=goal, Difficulty=difficulty,
-               Items=items, Swap=False, Pair=paired, MaxRounds=8 if mode=="demo" else 100, HideItems=args.hide_items)
-    progress_path = Path(str(dest) + ".progress")
-    with tempfile.TemporaryDirectory() as tmp:
-        config = Path(tmp, "job.json")
-        config.write_text(json.dumps(job))
-        command = [args.godot, "--headless", "--fixed-fps", "60", "--path", str(args.game),
-                        "--log-file", str(Path(tmp, "godot.log")), "res://training/Rollouts.tscn", "--",
-                        str(config)]
-        seen = None
-        for attempt in range(2):
-            if on_progress is None:
-                report = None
-            else:
-                callback = on_progress
-                report = lambda done, total, callback=callback: callback(done, total)
-            try:
-                seen = run_process(command, dest.with_suffix(".log"), args.timeout, progress_path=progress_path,
-                                   on_progress=report, append=attempt > 0)
-                break
-            except subprocess.CalledProcessError:
-                if attempt:
-                    raise
-                if on_progress:
-                    on_progress(0, matches, "重试")
-                message = f"{dest.name} 采样异常，正在进行第 {attempt + 2} 次采样"
-                if on_retry:
-                    on_retry(message)
-                else:
-                    print(message, flush=True)
-    if on_progress and (seen is None or seen < matches):
-        on_progress(matches, matches)
-    results = json.loads(dest.with_suffix(".json").read_text())
-    if len(results) != matches:
-        raise RuntimeError(f"Incomplete rollout: {dest}")
-    return dest
-
-
-def collect(args, folder, mode, policy, seed, count, opponent=None, title=None):
-    # Jobs cover classic and item-enabled matches as well as variable seat counts.
-    title = title or {"demo": "采集示范对局", "dagger": "采集纠偏对局", "ppo": "采集训练对局"}[mode]
-    board = getattr(args, "board", None)
-    against = opponent is not None
-    if board:
-        board.open(title, [
-            (f"part{i}", f"第 {i + 1} 组", rollout_detail(mode, i, against_history=against), count)
-            for i in range(4)
-        ])
-
-    def work(i):
-        detail = rollout_detail(mode, i, against_history=against)
-        def on_progress(done, total, note=None):
-            if board:
-                board.set(f"part{i}", done, note or detail)
-        rival = opponent if i == 3 else None
-        return rollout(args, folder / f"part{i}", mode, policy, seed+i*count, count, i, rival,
-                       items=i%4 != 0, players=0 if i%4 == 3 else 2, difficulty=i%3 if mode=="demo" else (2,0,2,1)[i%4],
-                       on_progress=on_progress if board else None, on_retry=board.log if board else None)
-    paths = []
-    try:
-        with ThreadPoolExecutor(args.workers) as pool:
-            paths = list(pool.map(work, range(4)))
-    finally:
-        if board:
-            board.close()
-    return load_samples([p.with_suffix(".bin") for p in paths])
-
-
-def load_samples(paths):
-    data = np.concatenate([np.fromfile(p, dtype=RECORD) for p in paths])
-    names = RECORD.names
-    if names is None:
-        raise RuntimeError("Sample record has no fields")
-    return tuple(torch.from_numpy(data[k].copy()) for k in names)
-
-
-def batches(n, size=256):
-    return torch.randperm(n).split(size)
-
-
-def imitate(model, data, epochs, board=None):
-    started = monotonic()
-    x, a, _, _ = data
-    if not len(x) or epochs < 1:
-        raise RuntimeError("Imitation received no decisions")
-    opt = torch.optim.Adam(model.parameters(), lr=.002)
-    steps = math.ceil(len(x) / 256)
-    if board:
-        board.open("模仿预训练", [("fit", "训练批次", f"共 {epochs} 轮", epochs * steps)])
-    epoch_loss = 0.
-    try:
-        for epoch in range(epochs):
-            epoch_loss = 0.
-            for n, ix in enumerate(batches(len(x)), 1):
-                heads = model.heads(model.features(x[ix]))
-                labels = a[ix].long()
-                loss = torch.stack([F.cross_entropy(head, label) for head, label in zip(
-                    heads, (labels // 6, labels // 2 % 3, labels % 2))]).sum()
-                opt.zero_grad(); loss.backward(); opt.step()
-                epoch_loss += float(loss.detach())
-                if board:
-                    board.set("fit", epoch * steps + n, f"第 {epoch + 1}/{epochs} 轮")
-    finally:
-        if board:
-            board.close()
-    print(f"模仿预训练完成，共 {len(x)} 步，末轮平均损失 {epoch_loss / steps:.4f}，"
-          f"耗时 {monotonic() - started:.1f} 秒", flush=True)
-
-
-def ppo(model, optimizer, data, board=None):
-    started = monotonic()
-    x, a, reward, end = data
-    steps = math.ceil(len(x) / PPO.batch_size)
-    total_loss = 0.
-    if board:
-        board.open("策略更新 (PPO)", [("ppo", "训练批次", "估计优势", PPO.epochs * steps)])
-    try:
-        with torch.no_grad():
-            features = torch.cat([model.features(part) for part in x.split(512)])
-            value = model.value(features).squeeze(-1)
-            old = model.logits(features).log_softmax(-1).gather(1, a.long()[:,None]).ravel()
-            advantages = np.zeros(len(x), np.float32)
-            values, terminal, r = value.numpy(), end.numpy(), reward.numpy()
-            acc = next_v = 0.
-            for i in reversed(range(len(x))):
-                live = 1-terminal[i]
-                acc = r[i] + PPO.discount*next_v*live - values[i] + PPO.discount*PPO.gae_lambda*acc*live
-                advantages[i], next_v = acc, values[i]
-            adv = torch.from_numpy(advantages)
-            returns = adv+value
-            adv = (adv-adv.mean())/(adv.std()+1e-6)
-        for epoch in range(PPO.epochs):
-            for n, ix in enumerate(batches(len(x), PPO.batch_size), 1):
-                h = model.features(x[ix])
-                dist = torch.distributions.Categorical(logits=model.logits(h))
-                ratio = (dist.log_prob(a[ix])-old[ix]).exp()
-                policy = -torch.minimum(ratio*adv[ix], ratio.clamp(1 - PPO.clip, 1 + PPO.clip)*adv[ix]).mean()
-                value_loss = F.mse_loss(model.value(h).ravel(), returns[ix])
-                loss = policy + PPO.value_weight * value_loss - PPO.entropy_weight * dist.entropy().mean()
-                optimizer.zero_grad(); loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), PPO.max_gradient)
-                optimizer.step()
-                total_loss += float(loss.detach())
-                if board:
-                    board.set("ppo", epoch * steps + n, f"第 {epoch + 1}/{PPO.epochs} 轮")
-    finally:
-        if board:
-            board.close()
-    print(f"策略更新完成，共 {PPO.epochs * steps} 批次，平均损失 {total_loss / (PPO.epochs * steps):.4f}，"
-          f"耗时 {monotonic() - started:.1f} 秒", flush=True)
-    return {"sampled_decisions": len(x), "optimizer_updates": PPO.epochs * steps}
-
-
-def summary(rows):
-    results=np.array([r["result"] for r in rows])
-    return dict(matches=len(rows), wins=int(sum(results==1)), losses=int(sum(results==-1)), draws=int(sum(results==0)),
-                rounds=sum(r["wins"]+r["losses"]+r["draws"] for r in rows),
-                pickups=np.sum([r["pickups"] for r in rows],0).tolist(),
-                uses=np.sum([r["uses"] for r in rows],0).tolist(), boostTicks=sum(r["boostTicks"] for r in rows))
-
-
-def evaluate(args, path, seed, pairs, folder, players=2, title="本轮效果测试", opponent=None):
-    # The two games for each seed swap the learner's seat in duels.
-    board = getattr(args, "board", None)
-    detail = f"{players} 台车"
-    if opponent:
-        detail += "，固定模型对手"
-    if args.hide_items:
-        detail += "，隐藏道具观测"
-    if board:
-        board.open(title, [("classic", "关道具", detail, pairs * 2), ("items", "开道具", detail, pairs * 2)])
-    def work(job):
-        items, offset = job
-        dest = folder / f"{int(items)}-{offset}"
-        on_progress = Tally(board, "items" if items else "classic", detail) if board else None
-        p = rollout(args, dest, "eval", path, seed+offset, min(args.pairs_per_job,pairs-offset)*2,
-                    opponent=opponent, items=items, players=players, goal=5, paired=True,
-                    on_progress=on_progress,
-                    on_retry=board.log if board else None)
-        return items, json.loads(p.with_suffix(".json").read_text())
-    grouped = {False:[], True:[]}
-    try:
-        with ThreadPoolExecutor(args.workers) as pool:
-            for items, rows in pool.map(work, [(i,k) for i in grouped for k in range(0,pairs,args.pairs_per_job)]):
-                grouped[items].extend(rows)
-    finally:
-        if board:
-            board.close()
-    metrics = {}
-    for items, rows in grouped.items():
-        item = summary(rows)
-        paired = np.array([r["result"]==1 for r in rows]).reshape(-1,2).mean(axis=1)
-        bootstrap = np.random.default_rng(42).choice(paired,(5000,pairs)).mean(axis=1)
-        item["paired95"] = np.quantile(bootstrap,[.025,.975]).tolist()
-        metrics["items" if items else "classic"] = item
-    (folder/"summary.json").write_text(json.dumps(metrics, indent=2))
-    score = min(m["wins"]/m["matches"] for m in metrics.values())
-    parts = [f"{label} {metrics[key]['wins']}/{metrics[key]['matches']}" for key, label in (("classic", "关道具"), ("items", "开道具"))]
-    print(f"  {title}  {'，'.join(parts)}，较低胜率 {score:.1%}", flush=True)
-    return score
+MAX_HISTORY = 8
+SAMPLING_QUOTAS = {
+    "history": .40,
+    "offensive": .20,
+    "fixed": .20,
+    "dodge": .20,
+}
+FIXED_OPPONENTS = ("guard", "ambush")
+MODES = (("classic", False), ("items", True))
 
 
 def default_game():
     if os.getenv("GAME"):
         return Path(os.environ["GAME"])
-    parent = ROOT.parent
-    sibling = parent / "Tank-Trouble"
+    sibling = ROOT.parent / "Tank-Trouble"
     if (sibling / "TankGame.csproj").is_file():
         return sibling
-    return parent.parent / "Development" / "Tank-Trouble"
+    return ROOT.parent.parent / "Development" / "Tank-Trouble"
 
 
 def default_godot():
@@ -254,191 +58,637 @@ def default_godot():
     return "godot"
 
 
-def main():
-    parser = argparse.ArgumentParser(prog="train")
-    parser.add_argument("--game", type=Path, default=default_game())
-    parser.add_argument("--godot", default=default_godot())
-    parser.add_argument("--run", type=Path, default=Path("runs/pilot"))
-    parser.add_argument("--prepare-game", action="store_true",
-                        help="Build the .NET game and import its Godot resources before training")
-    parser.add_argument("--demo", nargs="+", type=Path)
-    add_budget(parser)
-    parser.add_argument("--iterations", type=int, help="Override the number of PPO rounds")
-    parser.add_argument("--archive", type=Path, help="Frozen ONNX opponent for PPO")
-    parser.add_argument("--baseline", type=Path, help="Champion ONNX for --benchmark")
-    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
-    parser.add_argument("--timeout", type=int, default=1800)
-    parser.add_argument("--seed", type=int, default=731)
-    evaluation = parser.add_mutually_exclusive_group()
-    evaluation.add_argument("--benchmark", type=Path, help="Run the fixed release benchmark on an ONNX model")
-    evaluation.add_argument("--eval-only", type=Path, help="Test an ONNX model against the game's built-in computers")
-    parser.add_argument("--hide-items", action="store_true", help="Evaluate with ground item observations masked")
-    parser.add_argument("--players", choices=(2,3,4), type=int, default=2)
-    parser.add_argument("--pairs", type=int, default=TEST_PAIRS, help="Map pairs for --eval-only")
-    parser.add_argument("--pairs-per-job", type=int, default=4)
-    parser.add_argument("--choose", action="store_true",
-                        help="Open the start panel before building the game")
-    initial = parser.add_mutually_exclusive_group()
-    initial.add_argument("--resume", type=Path)
-    initial.add_argument("--init", type=Path, help="Start PPO from a trained Driver state dict")
-    args = parser.parse_args()
-    explicit_budget = args.iterations, args.matches
-    set_budget(args, "iterations")
-    args.game = args.game.resolve()
-    args.run = args.run.resolve()
-    if args.baseline and not args.benchmark:
-        parser.error("--baseline requires --benchmark")
-    if args.benchmark:
-        for model_path in (args.benchmark, args.baseline):
-            if model_path is not None and not model_path.is_file():
-                parser.error(f"Model file not found: {model_path}")
-        if min(args.workers, args.timeout) <= 0:
-            parser.error("--workers and --timeout must be positive")
-        if not (args.game / "TankGame.csproj").is_file():
-            parser.error(f"Tank Trouble source not found in {args.game}. Set --game.")
-        from tankdriver.tasks.benchmark import run_benchmark
-        raise SystemExit(0 if run_benchmark(args, args.benchmark, args.baseline) else 1)
-    if args.hide_items and not args.eval_only:
-        parser.error("--hide-items requires --eval-only")
-    if not (args.resume or args.eval_only or args.init or args.demo):
-        from tankdriver.panel import choose, latest_resume
-        if args.choose or latest_resume(args.run, args.iterations) is not None:
-            if choose(args, settings=args.choose) is None:
-                print("已取消。")
-                return
-    if args.resume:
-        existing = args.run / "metadata.json"
-        if existing.is_file():
-            previous = json.loads(existing.read_text(encoding="utf-8"))["arguments"]
-            args.preset = previous["preset"]
-            args.archive = args.archive or (Path(previous["archive"]) if previous["archive"] else None)
-            args.matches = explicit_budget[1] if explicit_budget[1] is not None else previous["matches"]
-            args.iterations = explicit_budget[0] if explicit_budget[0] is not None else previous["iterations"]
-    if not (args.eval_only or args.resume):
-        if args.preset == "standard":
-            if args.init is None:
-                parser.error("--preset standard requires --init with a trained Driver checkpoint")
-            if args.archive is None:
-                args.archive = args.init.with_suffix(".onnx")
-        if args.preset == "scratch" and args.init is not None:
-            parser.error("--preset scratch starts from fresh weights and cannot use --init")
-    if min(args.iterations, args.matches, args.pairs, args.pairs_per_job, args.workers, args.timeout) <= 0:
-        parser.error("Rounds, matches, pairs, workers and timeout must be positive")
-    for model_path in (args.init, args.resume, args.archive, args.eval_only, *(args.demo or [])):
-        if model_path is not None and not model_path.is_file():
-            parser.error(f"Input file not found: {model_path}")
-    if args.archive:
-        args.archive = args.archive.resolve()
-    torch.set_num_threads(2)
-    torch.manual_seed(args.seed)
-    args.run.mkdir(parents=True, exist_ok=True)
-    out = args.run
-    if not args.eval_only:
-        record_run(args, "train.py", inputs={
-            key: file_reference(value)
-            for key, value in {"init": args.init, "resume": args.resume, "archive": args.archive}.items()
-            if value is not None
-        } | {"demonstrations": [file_reference(path) for path in args.demo or []]},
-            settings={"optimizer": "Adam", "learning_rate": LEARNING_RATE, "rollout_groups": 4,
-                      "imitation_epochs": IMITATION_EPOCHS, "selection_seed": SELECTION_SEED,
-                      "selection_pairs": SELECTION_PAIRS})
-    args.board = Progress()
-    if args.prepare_game:
-        if not (args.game / "training" / "Rollouts.tscn").is_file():
-            parser.error(f"Tank Trouble training scene missing in {args.game}. Set --game or GAME.")
-        editor = shutil.which(args.godot)
-        if not editor:
-            parser.error(f"Godot .NET editor not found: {args.godot}. Set --godot or GODOT.")
-        args.godot = str(Path(editor).absolute())
-        if not shutil.which("dotnet"):
-            parser.error("Install the .NET 11 SDK and add dotnet to PATH.")
-        args.board.open("准备游戏环境", [("game", "游戏", "编译游戏", 2)])
-        try:
-            prepare(args, ["dotnet", "build", "TankGame.csproj"], out/"prepare-build.log")
-            args.board.set("game", 1, "导入 Godot 资源")
-            prepare(args, [args.godot, "--headless", "--editor", "--import"], out/"prepare-import.log")
-            args.board.set("game", 2, "完成")
-        finally:
-            args.board.close()
-    if args.eval_only:
-        evaluate(args,args.eval_only.resolve(),7_000_000,args.pairs,out/"diagnostic",args.players,title="测试现有模型")
-        return
-    model=Driver()
-    optimizer=torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
-    if args.resume:
-        state=torch.load(args.resume,weights_only=True)
-        model.load_state_dict(state["model"]); optimizer.load_state_dict(state["optimizer"])
-        torch.set_rng_state(state["rng"])
-        start=state["iteration"]+1; best=state["best"]
-        history=[out / p for p in state["history"]]
-        selected=out / state["selected"] if state.get("selected") else out / "best.onnx"
+def load_samples(paths):
+    records = np.concatenate([np.fromfile(path, dtype=RECORD) for path in paths])
+    if not len(records):
+        raise RuntimeError("Training received no decisions")
+    names = RECORD.names
+    if names is None:
+        raise RuntimeError("Training record layout is missing field names")
+    return tuple(torch.from_numpy(records[name].copy()) for name in names)
+
+
+def concatenate(*datasets):
+    return tuple(torch.cat(parts) for parts in zip(*datasets))
+
+
+def distribute_pairs(scenarios, pair_count, offset=0):
+    if pair_count <= 0:
+        return []
+    counts = [0] * len(scenarios)
+    for pair in range(pair_count):
+        counts[(pair + offset) % len(scenarios)] += 1
+    return [(scenario, count * 2) for scenario, count in zip(scenarios, counts) if count]
+
+
+def opponent_scenarios(opponent, prefix):
+    return [
+        Scenario(f"{prefix}-{label}", "policy", items, opponent=opponent)
+        for label, items in MODES
+    ]
+
+
+def offensive_scenarios():
+    return (
+        Scenario("hard-classic", "hard", False),
+        Scenario("coach-classic", "coach", False),
+        Scenario("hard-items", "hard", True),
+        Scenario("coach-items", "coach", True),
+    )
+
+
+def fixed_scenarios():
+    return tuple(
+        Scenario(f"{rival}-{label}", rival, items)
+        for rival in FIXED_OPPONENTS
+        for label, items in MODES
+    )
+
+
+def dodge_scenario():
+    return (Scenario("dodge-mixed", "idle", drill="dodge", seconds=2),)
+
+
+def unique_opponents(history, archive=None):
+    paths = []
+    seen = set()
+    for path in [*history, *([archive] if archive else [])]:
+        key = Path(path).resolve()
+        if key not in seen:
+            seen.add(key)
+            paths.append(key)
+    return paths
+
+
+def history_assignments(history, archive, pair_count, offset=0):
+    opponents = unique_opponents(history, archive)
+    if not opponents:
+        raise RuntimeError("The history opponent pool is empty")
+    assignments = {}
+    for pair in range(pair_count):
+        path = opponents[(pair + offset) % len(opponents)]
+        items = bool(pair % 2)
+        key = (path, items)
+        assignments[key] = assignments.get(key, 0) + 1
+    rows = []
+    for index, ((path, items), count) in enumerate(assignments.items()):
+        label = "items" if items else "classic"
+        scenario = Scenario(f"history-{index}-{label}", "policy", items, opponent=path)
+        rows.append((scenario, count * 2))
+    return rows
+
+
+def training_assignments(category, history, archive, matches, offset):
+    pairs = matches // 2
+    if category == "history":
+        return history_assignments(history, archive, pairs, offset)
+    if category == "offensive":
+        scenarios = offensive_scenarios()
+    elif category == "fixed":
+        scenarios = fixed_scenarios()
+    elif category == "dodge":
+        scenarios = dodge_scenario()
     else:
-        start=1
-        warm=out/"warm.onnx"
+        raise ValueError(f"Unknown training category: {category}")
+    return distribute_pairs(scenarios, pairs, offset)
+
+
+def collect_category(args, folder, category, assignments, mode, model, seed):
+    jobs = [(scenario, count, index) for index, (scenario, count) in enumerate(assignments)]
+    if not jobs:
+        raise RuntimeError(f"No rollout jobs for {category}")
+    board = args.board
+    labels = {
+        "history": "历史模型",
+        "offensive": "主动进攻",
+        "fixed": "固定点位",
+        "dodge": "混合躲弹",
+        "demonstration": "示范对局",
+        "dagger": "DAgger 纠偏",
+    }
+    title = f"{labels.get(category, category)} · {mode}"
+    if board:
+        board.open(title, [
+            (f"job-{index}", scenario.name, scenario.rival, count)
+            for scenario, count, index in jobs
+        ])
+
+    def task(entry):
+        scenario, count, index = entry
+        dest = folder / scenario.name
+        on_progress = Tally(board, f"job-{index}", scenario.name) if board else None
+        rows = rollout(
+            args, dest, scenario, mode, seed + index * 10_000, count, model,
+            goal=1, pairs=True, on_progress=on_progress,
+            on_retry=board.log if board else None,
+        )
+        return dest.with_suffix(".bin"), rows
+
+    try:
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            outputs = list(pool.map(task, jobs))
+    finally:
+        if board:
+            board.close()
+    datasets = load_samples([path for path, _ in outputs])
+    return datasets, [row for _, rows in outputs for row in rows]
+
+
+def cold_start_assignments(matches):
+    pairs = matches // 2
+    assignments = []
+    assignments.extend(distribute_pairs(offensive_scenarios(), pairs))
+    assignments.extend(distribute_pairs(fixed_scenarios(), pairs))
+    assignments.extend(distribute_pairs(dodge_scenario(), pairs))
+    return assignments
+
+
+def collect_demonstrations(args, folder, seed):
+    data, _ = collect_category(
+        args, folder, "demonstration", cold_start_assignments(args.matches),
+        "demo", None, seed,
+    )
+    return data
+
+
+def collect_training(args, folder, model, history, iteration, mode="ppo"):
+    datasets = {}
+    for index, category in enumerate(SAMPLING_QUOTAS):
+        assignments = training_assignments(
+            category, history, args.archive, args.matches,
+            offset=iteration + index,
+        )
+        datasets[category], _ = collect_category(
+            args, folder / category, category, assignments, mode, model,
+            args.seed + iteration * 40_000 + index * 3_000,
+        )
+    return datasets
+
+
+def batches(count, size=256):
+    return torch.randperm(count).split(size)
+
+
+def imitate(model, data, epochs, board=None):
+    x, action, _, _ = data
+    if not len(x) or epochs < 1:
+        raise RuntimeError("Imitation received no decisions")
+    optimizer = torch.optim.Adam(model.parameters(), lr=.002)
+    steps = math.ceil(len(x) / PPO.batch_size)
+    if board:
+        board.open("Guide 模仿预训练", [("fit", "训练批次", f"{len(x)} 个决策帧", epochs * steps)])
+    final_loss = 0.
+    try:
+        for epoch in range(epochs):
+            epoch_loss = 0.
+            for step, indices in enumerate(batches(len(x)), 1):
+                heads = model.heads(model.features(x[indices]))
+                labels = action[indices].long()
+                loss = torch.stack([
+                    F.cross_entropy(head, label)
+                    for head, label in zip(heads, (
+                        labels // 6, labels // 2 % 3, labels % 2,
+                    ))
+                ]).sum()
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+                epoch_loss += float(loss.detach())
+                if board:
+                    board.set("fit", epoch * steps + step, f"第 {epoch + 1}/{epochs} 轮")
+            final_loss = epoch_loss / steps
+    finally:
+        if board:
+            board.close()
+    print(f"模仿预训练完成，共 {len(x)} 步，末轮平均损失 {final_loss:.4f}", flush=True)
+
+
+def prepare_advantages(model, data):
+    x, action, reward, end = data
+    if not len(x):
+        raise RuntimeError("PPO category contains no decision frames")
+    with torch.no_grad():
+        features = torch.cat([model.features(part) for part in x.split(512)])
+        value = model.value(features).squeeze(-1)
+        old = model.logits(features).log_softmax(-1).gather(1, action.long()[:, None]).ravel()
+        advantages = np.zeros(len(x), np.float32)
+        values = value.numpy()
+        terminal = end.numpy()
+        rewards = reward.numpy()
+        accumulator = next_value = 0.
+        for index in reversed(range(len(x))):
+            live = 1 - terminal[index]
+            delta = rewards[index] + PPO.discount * next_value * live - values[index]
+            accumulator = delta + PPO.discount * PPO.gae_lambda * accumulator * live
+            advantages[index] = accumulator
+            next_value = values[index]
+        advantage = torch.from_numpy(advantages)
+        returns = advantage + value
+    return {"x": x, "action": action.long(), "old": old, "advantage": advantage, "returns": returns}
+
+
+def quota_counts(batch):
+    counts = [int(PPO.batch_size * SAMPLING_QUOTAS[name]) for name in SAMPLING_QUOTAS]
+    remainder = PPO.batch_size - sum(counts)
+    order = [0, 1, 2, 3, 0]
+    for extra in range(remainder):
+        counts[order[(batch + extra) % len(order)]] += 1
+    return counts
+
+
+def ppo(model, optimizer, datasets, board=None):
+    started = monotonic()
+    names = list(SAMPLING_QUOTAS)
+    groups = [prepare_advantages(model, datasets[name]) for name in names]
+    total_frames = sum(len(group["x"]) for group in groups)
+    all_advantages = torch.cat([group["advantage"] for group in groups])
+    mean, std = all_advantages.mean(), all_advantages.std() + 1e-6
+    for group in groups:
+        group["advantage"] = (group["advantage"] - mean) / std
+
+    minimum_steps = math.ceil(total_frames / PPO.batch_size)
+    steps = max(5, math.ceil(minimum_steps / 5) * 5)
+    updates = PPO.epochs * steps
+    if board:
+        board.open("策略更新 (PPO)", [("ppo", "训练批次", "按决策帧配比采样", updates)])
+    total_loss = 0.
+    used = [0, 0, 0, 0]
+    try:
+        for epoch in range(PPO.epochs):
+            for step in range(steps):
+                counts = quota_counts(step)
+                used = [a + b for a, b in zip(used, counts)]
+                x_parts, action_parts, old_parts, advantage_parts, return_parts = [], [], [], [], []
+                for group, count in zip(groups, counts):
+                    indices = torch.randint(len(group["x"]), (count,))
+                    x_parts.append(group["x"][indices])
+                    action_parts.append(group["action"][indices])
+                    old_parts.append(group["old"][indices])
+                    advantage_parts.append(group["advantage"][indices])
+                    return_parts.append(group["returns"][indices])
+                order = torch.randperm(PPO.batch_size)
+                x = torch.cat(x_parts)[order]
+                action = torch.cat(action_parts)[order]
+                old = torch.cat(old_parts)[order]
+                advantage = torch.cat(advantage_parts)[order]
+                returns = torch.cat(return_parts)[order]
+
+                features = model.features(x)
+                distribution = torch.distributions.Categorical(logits=model.logits(features))
+                ratio = (distribution.log_prob(action) - old).exp()
+                policy_loss = -torch.minimum(
+                    ratio * advantage,
+                    ratio.clamp(1 - PPO.clip, 1 + PPO.clip) * advantage,
+                ).mean()
+                value_loss = F.mse_loss(model.value(features).ravel(), returns)
+                loss = policy_loss + PPO.value_weight * value_loss - PPO.entropy_weight * distribution.entropy().mean()
+                if not torch.isfinite(loss):
+                    raise FloatingPointError("PPO produced a non-finite loss")
+                optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), PPO.max_gradient)
+                optimizer.step()
+                total_loss += float(loss.detach())
+                if board:
+                    board.set("ppo", epoch * steps + step + 1, f"第 {epoch + 1}/{PPO.epochs} 轮")
+    finally:
+        if board:
+            board.close()
+    sampled = dict(zip(names, used))
+    print(
+        f"策略更新完成，共 {updates} 批次，平均损失 {total_loss / updates:.4f}，"
+        f"决策帧配额 {sampled}，耗时 {monotonic() - started:.1f} 秒",
+        flush=True,
+    )
+    return {
+        "sampled_decisions": total_frames,
+        "optimizer_updates": updates,
+        "update_decisions": updates * PPO.batch_size,
+        "sampled_by_category": {name: len(datasets[name][0]) for name in names},
+        "update_by_category": sampled,
+    }
+
+
+def dodge_rate(report):
+    row = report["dodge-mixed"]
+    return row["drillPassed"] / max(1, row["drillRounds"])
+
+
+def guard_majority(report):
+    return all(
+        report[f"{rival}-{mode}"]["wins"] * 2 > report[f"{rival}-{mode}"]["matches"]
+        for rival in FIXED_OPPONENTS
+        for mode, _ in MODES
+    )
+
+
+def ranking(report, starting_dodge):
+    fixed_ok = guard_majority(report)
+    dodge_ok = dodge_rate(report) >= starting_dodge
+    history_rows = [row for name, row in report.items() if name.startswith("history-")]
+    history_wins = sum(row["wins"] for row in history_rows)
+    history_matches = sum(row["matches"] for row in history_rows)
+    history_rate = history_wins / max(1, history_matches)
+    rule_wins = sum(
+        row["wins"] for name, row in report.items()
+        if not name.startswith("history-") and name != "dodge-mixed"
+    )
+    return (fixed_ok and dodge_ok, history_rate, report["dodge-mixed"]["drillPassed"], rule_wins)
+
+
+def selection_scenarios(history, archive):
+    rivals = unique_opponents(history, archive)
+    history = tuple(
+        scenario
+        for index, path in enumerate(rivals)
+        for scenario in opponent_scenarios(path, f"history-{index}")
+    )
+    return history + offensive_scenarios() + fixed_scenarios() + dodge_scenario()
+
+
+def evaluate_selection(args, model, folder, history, archive, title):
+    report = evaluate(
+        args, folder, model,
+        selection_scenarios(history, archive),
+        SELECTION_PAIRS, SELECTION_SEED, goal=5, title=title,
+    )
+    return report
+
+
+def report_rank(title, report, rank, selected, elapsed):
+    gate = "通过" if rank[0] else "未通过"
+    print(
+        f"{title}  固定点位与躲弹门禁 {gate}，history 胜率 {rank[1]:.1%}，"
+        f"混合躲弹 {report['dodge-mixed']['drillPassed']}/{report['dodge-mixed']['drillRounds']}，"
+        f"规则对手胜场 {rank[3]}，当前最佳 {selected}，本轮耗时 {elapsed:.1f} 秒",
+        flush=True,
+    )
+
+
+def save_checkpoint(path, model, optimizer, iteration, best_rank, selected, history,
+                    baseline_report, rng):
+    torch.save({
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "iteration": iteration,
+        "best_rank": list(best_rank),
+        "selected": str(selected.relative_to(path.parents[3])),
+        "history": [str(item.relative_to(path.parents[3])) for item in history],
+        "baseline_report": baseline_report,
+        "rng": rng,
+    }, path)
+
+
+def train(args, parser):
+    work = args.run / "candidate" / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    record_run(args, "tankdriver.tasks.train", inputs={
+        key: file_reference(value)
+        for key, value in {
+            "init": args.init, "resume": args.resume, "archive": args.archive,
+        }.items() if value is not None
+    } | {"demonstrations": [file_reference(path) for path in args.demo or []]},
+        settings={
+            "optimizer": "Adam",
+            "learning_rate": LEARNING_RATE,
+            "imitation_epochs": IMITATION_EPOCHS,
+            "selection_seed": SELECTION_SEED,
+            "selection_pairs": SELECTION_PAIRS,
+            "sampling_quotas": SAMPLING_QUOTAS,
+            "history_pool_size": MAX_HISTORY,
+            "reward": {
+                "win": 1.0, "loss": -1.0, "dodge_pass": 1.0, "dodge_hit": -1.0,
+                "ppo_draw": -0.20, "full_capacity_fire": -0.03,
+                "full_capacity_fire_game_cap": -0.15, "lethal_self_hit": -0.10,
+            },
+        })
+
+    model = Driver()
+    optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
+    warm = work / "warm.onnx"
+    warm_weights = work / "warm.pt"
+    start = 1
+
+    if args.resume:
+        state = torch.load(args.resume, weights_only=True)
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        torch.set_rng_state(state["rng"])
+        start = state["iteration"] + 1
+        best_rank = tuple(state["best_rank"])
+        selected = args.run / state["selected"]
+        history = [args.run / path for path in state["history"]]
+        baseline_report = state["baseline_report"]
+        starting_dodge = dodge_rate(baseline_report)
+    else:
         if args.init:
             try:
                 model.load_state_dict(torch.load(args.init, weights_only=True))
             except RuntimeError as error:
                 parser.error(f"Checkpoint is incompatible with Driver: {error}")
-            export(model,warm,torch.zeros(699))
         else:
-            demos=load_samples(args.demo) if args.demo else collect(args,out/"demo","demo",None,100,args.matches)
-            imitate(model, demos, IMITATION_EPOCHS[0], args.board)
-            export(model,warm,demos[0][0])
-            corrections=collect(args,out/"dagger","dagger",warm,args.seed+20_000,args.matches)
-            combined=tuple(torch.cat([a,b]) for a,b in zip(demos,corrections))
+            demonstrations = load_samples(args.demo) if args.demo else collect_demonstrations(
+                args, work / "demonstrations", args.seed + 100,
+            )
+            imitate(model, demonstrations, IMITATION_EPOCHS[0], args.board)
+            export(model, warm, demonstrations[0][0])
+            corrections = collect_training(
+                args, work / "dagger", warm, [warm], 0, mode="dagger",
+            )
+            combined = concatenate(demonstrations, *corrections.values())
             imitate(model, combined, IMITATION_EPOCHS[1], args.board)
-            export(model,warm,combined[0][0])
-        torch.save(model.state_dict(),out/"warm.pt")
-        torch.save(model.state_dict(),out/"best.pt")
+            export(model, warm, demonstrations[0][0])
+
+        if args.init:
+            export(model, warm, torch.zeros(699))
+        torch.save(model.state_dict(), warm_weights)
         history = [warm]
-        best = evaluate(args, warm, SELECTION_SEED, SELECTION_PAIRS, out / "selection-warm",
-                        title="起始模型测试", opponent=args.archive)
-        selected=warm
-    for iteration in range(start,args.iterations+1):
+        baseline_report = evaluate_selection(
+            args, warm, work / "selection-start", [warm], args.archive, "start",
+        )
+        starting_dodge = dodge_rate(baseline_report)
+        best_rank = ranking(baseline_report, starting_dodge)
+        selected = warm
+        report_rank("start", baseline_report, best_rank, selected.relative_to(args.run), 0.)
+
+    for iteration in range(start, args.iterations + 1):
         started = monotonic()
         print(f"\n── 第 {iteration}/{args.iterations} 轮训练 ──", flush=True)
-        folder=out/f"iter-{iteration:03d}"
-        past = history[:-1] or history
-        opponent = args.archive if args.archive and iteration % 2 else past[-1]
-        data = collect(args, folder, "ppo", history[-1], args.seed + iteration * 40_000,
-                       args.matches, opponent, title="采集训练对局")
-        record_ppo(folder, ppo(model, optimizer, data, args.board), args.matches)
-        candidate=folder/"driver.onnx"; export(model,candidate,data[0][0])
-        history.append(candidate)
-        score = evaluate(args, candidate, SELECTION_SEED, SELECTION_PAIRS, folder / "selection",
-                         opponent=args.archive)
-        if score>=best:
-            best=score; selected=candidate
-            torch.save(model.state_dict(),out/"best.pt")
-        print(f"  当前最佳 {selected.relative_to(out)}，本轮耗时 {monotonic() - started:.1f} 秒", flush=True)
-        torch.save(dict(model=model.state_dict(),optimizer=optimizer.state_dict(),iteration=iteration,
-                        best=best,selected=str(selected.relative_to(out)),
-                        history=[str(p.relative_to(out)) for p in history],rng=torch.get_rng_state()),folder/"resume.pt")
-    if selected.parent == out and selected.name == "warm.onnx":
-        weights = out / "warm.pt"
-    elif (checkpoint := selected.with_name("resume.pt")).is_file():
-        weights = selected.with_suffix(".pt")
-        torch.save(torch.load(checkpoint, weights_only=True)["model"], weights)
+        folder = work / f"iter-{iteration:03d}"
+        folder.mkdir(parents=True, exist_ok=True)
+        rollout_policy = folder / "policy.onnx"
+        export(model, rollout_policy, torch.zeros(699))
+        datasets = collect_training(args, folder / "rollouts", rollout_policy, history, iteration)
+        metrics = ppo(model, optimizer, datasets, args.board)
+        record_ppo(folder, metrics, args.matches)
+
+        candidate = folder / "driver.onnx"
+        candidate_weights = folder / "driver.pt"
+        export(model, candidate, datasets["history"][0][0])
+        torch.save(model.state_dict(), candidate_weights)
+        report = evaluate_selection(
+            args, candidate, folder / "selection", history, args.archive,
+            f"iter-{iteration:03d}",
+        )
+        rank = ranking(report, starting_dodge)
+        if rank > best_rank:
+            selected = candidate
+            best_rank = rank
+            history.append(candidate)
+            history = history[-MAX_HISTORY:]
+        report_rank(
+            f"iter-{iteration:03d}", report, rank, selected.relative_to(args.run),
+            monotonic() - started,
+        )
+        save_checkpoint(
+            folder / "resume.pt", model, optimizer, iteration, best_rank, selected,
+            history, baseline_report, torch.get_rng_state(),
+        )
+
+    selected_weights = selected.with_suffix(".pt")
+    save_selected(
+        args.run, selected, selected_weights, "Driver",
+        (work / f"iter-{iteration:03d}" for iteration in range(1, args.iterations + 1)),
+        training_baseline={"dodge": {
+            "drillPassed": baseline_report["dodge-mixed"]["drillPassed"],
+            "drillRounds": baseline_report["dodge-mixed"]["drillRounds"],
+            "survival_rate": starting_dodge,
+        }},
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="train")
+    parser.add_argument("--game", type=Path, default=default_game())
+    parser.add_argument("--godot", default=default_godot())
+    parser.add_argument("--run", type=Path)
+    parser.add_argument("--demo", nargs="+", type=Path)
+    add_budget(parser, default=None)
+    parser.add_argument("--iterations", type=int)
+    parser.add_argument("--archive", type=Path, help="Fixed ONNX opponent always retained in the training pool")
+    parser.add_argument("--baseline", type=Path, help="Champion ONNX used by --benchmark")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
+    parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--seed", type=int, default=731)
+    evaluation = parser.add_mutually_exclusive_group()
+    evaluation.add_argument("--benchmark", type=Path)
+    evaluation.add_argument("--eval-only", type=Path)
+    parser.add_argument("--hide-items", action="store_true")
+    parser.add_argument("--players", choices=(2, 3, 4), type=int, default=2)
+    parser.add_argument("--pairs", type=int, default=32)
+    parser.add_argument("--pairs-per-job", type=int, default=4)
+    parser.add_argument("--choose", action="store_true")
+    initial = parser.add_mutually_exclusive_group()
+    initial.add_argument("--resume", type=Path)
+    initial.add_argument("--init", type=Path)
+    args = parser.parse_args()
+
+    if args.run is None:
+        args.run = args.resume.resolve().parents[3] if args.resume else Path("runs/pilot")
+    args.run = args.run.resolve()
+    args.game = args.game.resolve()
+    args.run.mkdir(parents=True, exist_ok=True)
+
+    if args.baseline and not args.benchmark:
+        parser.error("--baseline requires --benchmark")
+    if args.hide_items and not args.eval_only:
+        parser.error("--hide-items requires --eval-only")
+    if args.benchmark:
+        for path in (args.benchmark, args.baseline):
+            if path is not None and not path.is_file():
+                parser.error(f"Model file not found: {path}")
+        if min(args.workers, args.timeout) <= 0:
+            parser.error("--workers and --timeout must be positive")
+        if not (args.game / "TankGame.csproj").is_file():
+            parser.error(f"Tank Trouble source not found in {args.game}. Set --game.")
+        args.godot = shutil.which(args.godot) or args.godot
+        args.board = Progress()
+        from tankdriver.tasks.benchmark import run_benchmark
+        raise SystemExit(0 if run_benchmark(args, args.benchmark, args.baseline) else 1)
+
+    if args.resume:
+        metadata_path = args.run / "metadata.json"
+        if not metadata_path.is_file():
+            parser.error(f"Resume metadata not found: {metadata_path}")
+        previous = json.loads(metadata_path.read_text(encoding="utf-8"))["arguments"]
+        args.preset = args.preset or previous["preset"]
+        args.matches = args.matches if args.matches is not None else previous["matches"]
+        args.iterations = args.iterations if args.iterations is not None else previous["iterations"]
+        args.archive = args.archive or (Path(previous["archive"]) if previous.get("archive") else None)
+    elif args.preset is None:
+        args.preset = "standard" if args.init else "scratch"
+
+    explicit_standard = args.preset == "standard" and not (args.init or args.resume or args.eval_only)
+    if explicit_standard:
+        parser.error("--preset standard requires --init with a trained Driver checkpoint")
+    if args.preset == "scratch" and args.init:
+        parser.error("--preset scratch starts from fresh weights and cannot use --init")
+    if args.preset not in ("quick", "standard", "scratch"):
+        parser.error("--preset must be quick, standard, or scratch")
+    if args.resume is None and args.preset == "standard" and args.init is None:
+        parser.error("--preset standard requires --init with a trained Driver checkpoint")
+
+    if args.iterations is None:
+        set_budget(args, "iterations")
     else:
-        weights = out / "best.pt"
-    save_selected(out, selected, weights, "Driver", (path.parent for path in history[1:]))
+        if args.matches is None:
+            from tankdriver.experiment import PRESETS
+            args.matches = PRESETS[args.preset].matches
+    if min(args.iterations, args.matches, args.workers, args.timeout) <= 0 or args.matches % 2:
+        parser.error("Iterations, workers and timeout must be positive; matches must be an even number")
+    if min(args.pairs, args.pairs_per_job) <= 0:
+        parser.error("Pairs and pairs-per-job must be positive")
+    for path in (args.init, args.resume, args.archive, *(args.demo or []), args.eval_only):
+        if path is not None and not path.is_file():
+            parser.error(f"Input file not found: {path}")
+    if args.archive:
+        args.archive = args.archive.resolve()
 
+    if not (args.resume or args.eval_only or args.init or args.demo):
+        from tankdriver.panel import choose
+        if args.choose:
+            if choose(args) is None:
+                print("已取消。")
+                return
+            if args.iterations is None:
+                set_budget(args, "iterations")
 
-def prepare(args, command, log_path):
-    try:
-        run_process(command, log_path, args.timeout, cwd=args.game)
-    except subprocess.CalledProcessError as error:
-        args.board.set("game", args.board.current("game"), "失败")
-        tail = Path(log_path).read_text(errors="replace")[-2000:]
-        raise subprocess.CalledProcessError(error.returncode, command, output=tail) from None
+    editor = shutil.which(args.godot)
+    if not editor:
+        parser.error(f"Godot .NET editor not found: {args.godot}. Set --godot or GODOT.")
+    args.godot = str(Path(editor).absolute())
+    if not shutil.which("dotnet"):
+        parser.error("Install the .NET 11 SDK and add dotnet to PATH.")
+    if not (args.game / "TankGame.csproj").is_file():
+        parser.error(f"Tank Trouble source not found in {args.game}. Set --game.")
+
+    args.board = Progress()
+    torch.set_num_threads(2)
+    torch.manual_seed(args.seed)
+
+    if args.eval_only:
+        with tempfile.TemporaryDirectory(prefix="tank-diagnostic-") as temporary:
+            args.staged = Path(temporary) / "game"
+            prepare_game(args.godot, args.game, args.staged, args.run / "diagnostic")
+            evaluate_builtin(args, args.eval_only.resolve(), args.pairs, args.run / "diagnostic", args.players)
+        return
+
+    with tempfile.TemporaryDirectory(prefix="tank-train-") as temporary:
+        args.staged = Path(temporary) / "game"
+        args.board.open("准备游戏环境", [
+            ("copy", "游戏副本", "复制源码", 1),
+            ("build", "游戏副本", "编译 .NET 11", 1),
+            ("import", "Godot", "导入资源", 1),
+        ])
+        try:
+            prepare_game(
+                args.godot, args.game, args.staged, args.run / "candidate" / "work",
+                on_step=lambda step: args.board.set(step, 1, "完成"),
+            )
+        finally:
+            args.board.close()
+        train(args, parser)
 
 
 if __name__ == "__main__":
-    if "--curriculum" in sys.argv[1:]:
-        from tankdriver.tasks.curriculum import main as run_curriculum
-        launcher_flags = {"--curriculum", "--choose", "--prepare-game"}
-        run_curriculum([arg for arg in sys.argv[1:] if arg not in launcher_flags])
-    else:
-        main()
-
+    main()

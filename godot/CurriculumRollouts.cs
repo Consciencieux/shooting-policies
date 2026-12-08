@@ -6,7 +6,7 @@ using System.Text.Json;
 
 public sealed record CurriculumJob(string Output, string Mode, string Model, string Opponent,
     string Rival, string Drill, int Seed, int Matches, int Goal, int Seconds,
-    bool Items, bool Pair, int MaxRounds, string Trial = "policy", int SelfReturnPenalty = 0);
+    bool Items, bool Pair, int MaxRounds);
 
 public partial class CurriculumRollouts : Node
 {
@@ -18,24 +18,18 @@ public partial class CurriculumRollouts : Node
     private Random random = null!;
     private PolicyModel? learner, opponent;
     private BinaryWriter? samples;
-    private readonly List<(float[] Board, int Action)> trajectory = new();
+    private readonly List<(float[] Board, int Action, float Reward)> trajectory = new();
     private readonly List<object> results = new();
-    private readonly HashSet<ulong> burstShots = new(), sideShots = new();
-    private int number, round, seat, wins, losses, draws, selfHits, burstSelfHits, burstHits;
-    private int sideHits, sideSelfHits;
-    private int muzzleSelfHits, reflectedSelfHits, reflectedEliminations;
-    private bool lethalReturn, survivedReturn;
+    private int number, round, seat, wins, losses, draws, selfHits, muzzleSelfHits;
+    private int reflectedSelfHits, reflectedEliminations, drillRounds, drillPassed;
+    private int startTick, playingTicks, capacityPenaltyCount;
     private int[] pickups = new int[5], uses = new int[5];
     private bool[] hadItem = new bool[5];
-    private bool ended, prepared, settled;
-    private int drillRounds, drillPassed;
-    private int startTick, playingTicks;
-    private bool hasFired;
-    private Vector2? practicePickup;
-    private int firstBurstTick;
+    private bool ended, prepared, settled, hasFired, selfDeathByOwnBullet, dodgeSurvived;
+    private string drillPattern = "";
     private readonly Bindings bindings = new();
 
-    private bool IsDodge => job.Drill is "dodge" or "dodge-direct" or "dodge-cross";
+    private bool IsDodge => job.Drill == "dodge";
 
     public override void _Ready()
     {
@@ -59,30 +53,23 @@ public partial class CurriculumRollouts : Node
         random = new Random(seed ^ 0x41c926);
         match = new MatchController
         {
-            Config = new([new(0, Source.Bot, 0, 2), new(1, Source.Bot, 0, 2)], seed % 3, 20, job.Goal, job.Seconds, seed, job.Items),
+            Config = new([new(0, Source.Bot, 0, 2), new(1, Source.Bot, 0, 2)],
+                seed % 3, 20, job.Goal, job.Seconds, seed, job.Items),
             Rules = rules,
             Inputs = bindings,
             Sound = _ => { },
             ReduceMotion = true
         };
-        wins = losses = draws = selfHits = burstHits = burstSelfHits = sideHits = sideSelfHits = drillRounds = drillPassed = 0;
-        muzzleSelfHits = reflectedSelfHits = reflectedEliminations = 0;
-        pickups = new int[5]; uses = new int[5]; hadItem = new bool[5];
+        wins = losses = draws = selfHits = muzzleSelfHits = reflectedSelfHits = reflectedEliminations = 0;
+        drillRounds = drillPassed = 0;
+        capacityPenaltyCount = 0;
+        pickups = new int[5];
+        uses = new int[5];
+        hadItem = new bool[5];
         ended = prepared = settled = false;
         AddChild(match);
         match.PickedUp += (tank, item) => { if (tank == self) pickups[(int)item]++; };
-        match.PowerConsumed += (tank, item) =>
-        {
-            if (tank != self) return;
-            uses[(int)item]++;
-            if (item != Power.Burst) return;
-            if (firstBurstTick < 0) firstBurstTick = playingTicks;
-            foreach (var shot in match.Shots.Where(s => s.OwnerTank == self && s.Life == rules.ShotLife))
-            {
-                burstShots.Add(shot.GetInstanceId());
-                if (Mathf.Abs(self.Facing.AngleTo(shot.Direction)) > .25f) sideShots.Add(shot.GetInstanceId());
-            }
-        };
+        match.PowerConsumed += (tank, item) => { if (tank == self) uses[(int)item]++; };
         match.PracticeHit += OnHit;
         match.Changed += Advance;
         Attach();
@@ -94,12 +81,10 @@ public partial class CurriculumRollouts : Node
         self = match.Tanks[seat];
         enemy = match.Tanks[1 - seat];
         coach = new Coach(match, self);
-        burstShots.Clear(); sideShots.Clear();
-        playingTicks = 0; startTick = -1;
-        prepared = settled = hasFired = false;
-        lethalReturn = survivedReturn = false;
-        practicePickup = null;
-        firstBurstTick = -1;
+        playingTicks = 0;
+        startTick = -1;
+        prepared = settled = hasFired = selfDeathByOwnBullet = dodgeSurvived = false;
+        drillPattern = "";
         self.Driver = new PolicyDriver(new BoardObservation(match, self), Choose);
         if (job.Rival == "hard") return;
         var rivalCoach = new Coach(match, enemy);
@@ -118,11 +103,20 @@ public partial class CurriculumRollouts : Node
 
     private void PrepareDrill()
     {
-        if (job.Drill == "match") return;
+        if (!IsDodge) return;
         match.SuppressPracticeSpawns();
-        if (job.Drill == "self-return")
+        int pattern = ((match.Config.Seed % 5) + 5) % 5;
+        if (pattern == 1)
+        {
+            if (TryPrepareBankedShot()) return;
+            PrepareReturn();
+            drillPattern = "own-return";
+            return;
+        }
+        if (pattern == 4)
         {
             PrepareReturn();
+            drillPattern = "own-return";
             return;
         }
         var maze = match.Field.Layout;
@@ -133,53 +127,93 @@ public partial class CurriculumRollouts : Node
             var center = maze.Center(id);
             foreach (var facing in axes.OrderBy(_ => random.Next()))
             {
-                float distance = IsDodge ? random.Next(147, 222) : random.Next(100, 206);
+                float distance = random.Next(147, 222);
                 var opponentPosition = center + facing * distance;
                 if (!match.ClearLine(center, opponentPosition, rules.TankRadius)) continue;
                 var side = facing.Orthogonal();
                 if (!match.ClearLine(center, center + side * 33, rules.TankRadius) &&
-                   !match.ClearLine(center, center - side * 33, rules.TankRadius)) continue;
-                var cross = side;
-                const float crossDistance = 122;
-                if (job.Drill == "dodge-cross")
-                {
-                    if (!match.ClearLine(center, center + cross * crossDistance, rules.ShotRadius))
-                        cross = -cross;
-                    if (!match.ClearLine(center, center + cross * crossDistance, rules.ShotRadius))
-                        continue;
-                }
+                    !match.ClearLine(center, center - side * 33, rules.TankRadius)) continue;
 
                 self.Position = center;
                 self.Rotation = facing.Angle() + Mathf.DegToRad(random.Next(-95, 96));
                 enemy.Position = opponentPosition;
                 enemy.Rotation = (-facing).Angle();
-                if (IsDodge)
+                Vector2 muzzle = enemy.Position - facing * rules.Muzzle;
+                Vector2 incoming = -facing;
+                match.AddPracticeShot(enemy, muzzle, incoming);
+                if (pattern == 2)
                 {
-                    match.AddPracticeShot(enemy, enemy.Position - facing * rules.Muzzle, -facing);
-                    if (job.Drill == "dodge-cross")
+                    var cross = side;
+                    const float crossDistance = 122;
+                    if (!match.ClearLine(center, center + cross * crossDistance, rules.ShotRadius))
+                        cross = -cross;
+                    if (match.ClearLine(center, center + cross * crossDistance, rules.ShotRadius))
                         match.AddPracticeShot(enemy, center + cross * crossDistance, -cross);
-                    if (job.Drill == "dodge" && number % 3 == 0 &&
-                        match.ClearLine(center, center + side * 152, rules.ShotRadius))
-                        match.AddPracticeShot(enemy, center + side * 152, -side);
-                    startTick = playingTicks;
+                    drillPattern = "cross";
                 }
-                if (job.Drill == "burst-fire") self.Equip(Power.Burst);
-                if (job.Drill == "burst-pick")
+                else if (pattern == 3)
                 {
-                    var direction = number % 2 == 0 ? side : -side;
-                    var point = center + direction * random.Next(38, 77);
-                    if (match.ClearLine(center, point, rules.TankRadius))
-                    {
-                        match.AddPracticeItem(Power.Burst, point);
-                        practicePickup = point;
-                    }
+                    foreach (float angle in new[] { -.5f, 0f, .5f })
+                        if (angle != 0)
+                            match.AddPracticeShot(enemy, muzzle, incoming.Rotated(angle));
+                    drillPattern = "scatter";
                 }
+                else
+                {
+                    drillPattern = "direct";
+                }
+                startTick = playingTicks;
                 drillRounds++;
                 return;
             }
         }
-        if (IsDodge && job.Mode == "eval" && job.Drill != "dodge")
-            throw new InvalidOperationException($"No lane for {job.Drill} on seed {match.Config.Seed}");
+        throw new InvalidOperationException("No reachable lane for the mixed dodge drill");
+    }
+
+    private bool TryPrepareBankedShot()
+    {
+        var maze = match.Field.Layout;
+        var space = match.GetWorld2D().DirectSpaceState;
+        var targets = Enumerable.Range(0, maze.Count).OrderBy(_ => random.Next()).Take(6);
+        var sources = Enumerable.Range(0, maze.Count).OrderBy(_ => random.Next()).Take(18).ToArray();
+        foreach (int targetId in targets)
+        {
+            var target = maze.Center(targetId);
+            self.Position = target;
+            self.Rotation = Mathf.DegToRad(random.Next(360));
+            foreach (int sourceId in sources)
+            {
+                var source = maze.Center(sourceId);
+                if (source.DistanceTo(target) < 155 || source.DistanceTo(target) > 500) continue;
+                foreach (int turn in Enumerable.Range(0, 48).OrderBy(_ => random.Next()))
+                {
+                    Vector2 direction = Vector2.Right.Rotated(turn * Mathf.Tau / 48);
+                    using var query = PhysicsRayQueryParameters2D.Create(source, source + direction * 1200, 1);
+                    var wall = space.IntersectRay(query);
+                    if (wall.Count == 0) continue;
+                    Vector2 normal = wall["normal"].AsVector2();
+                    Vector2 hit = wall["position"].AsVector2();
+                    Vector2 reflected = direction.Bounce(normal).Normalized();
+                    Vector2 toTarget = target - hit;
+                    float along = toTarget.Dot(reflected);
+                    float miss = Mathf.Abs(toTarget.Cross(reflected));
+                    if (along < 60 || along > 520 || miss > rules.TankRadius + rules.ShotRadius) continue;
+                    if (!match.ClearLine(hit + reflected * .2f, target, rules.ShotRadius)) continue;
+
+                    Vector2 shooter = source - direction * rules.Muzzle;
+                    if (shooter.DistanceTo(target) < rules.TankRadius * 2 ||
+                        !match.ClearLine(shooter, source, rules.TankRadius)) continue;
+                    enemy.Position = shooter;
+                    enemy.Rotation = direction.Angle();
+                    match.AddPracticeShot(enemy, source, direction);
+                    startTick = playingTicks;
+                    drillPattern = "banked";
+                    drillRounds++;
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private void PrepareReturn()
@@ -200,7 +234,6 @@ public partial class CurriculumRollouts : Node
                     !match.ClearLine(center, center - side * 39, rules.TankRadius)) continue;
                 self.Position = center;
                 self.Rotation = direction.Angle() + Mathf.DegToRad(random.Next(-160, 161));
-                // Leave a real opponent elsewhere in the maze and let the shot hit a real wall.
                 int far = Enumerable.Range(0, maze.Count).MaxBy(k => center.DistanceSquaredTo(maze.Center(k)));
                 enemy.Position = maze.Center(far);
                 match.AddPracticeShot(self, spawn, direction);
@@ -217,15 +250,7 @@ public partial class CurriculumRollouts : Node
         int action;
         if (learner == null)
         {
-            bool seek = job.Items && (job.Trial != "pass" || playingTicks > 66);
-            action = coach.Choose(board, seek);
-            if (job.Trial == "take" && practicePickup is Vector2 point && playingTicks <= 66 && self.Effect != Power.Burst)
-            {
-                float angle = self.Facing.AngleTo(point - self.Position);
-                action = Coach.Command(Mathf.Abs(angle) < .85f ? 1 : 0, Mathf.Abs(angle) > .105f ? Math.Sign(angle) : 0, false);
-            }
-            if (job.Trial == "now" && playingTicks <= 4 && self.Effect == Power.Burst) action |= 1;
-            if (job.Trial == "wait" && playingTicks <= 16) action &= ~1;
+            action = coach.Choose(board, job.Items);
         }
         else
         {
@@ -234,34 +259,34 @@ public partial class CurriculumRollouts : Node
             if (job.Mode == "ppo")
             {
                 float max = logits.Max();
-                var weights = logits.Select(x => Math.Exp(x - max)).ToArray();
+                var weights = logits.Select(x => System.Math.Exp(x - max)).ToArray();
                 double draw = random.NextDouble() * weights.Sum();
                 for (int i = 0; i < weights.Length; i++)
                     if ((draw -= weights[i]) <= 0) { action = i; break; }
             }
         }
         int label = job.Mode == "dagger" ? coach.Choose(board, job.Items) : action;
-        if (samples != null) trajectory.Add(((float[])board.Clone(), label));
+        float reward = 0;
+        if (!IsDodge && job.Mode == "ppo" && action % 2 == 1 && self.InFlight == rules.Capacity - 1 && board[1] < .06f && capacityPenaltyCount < 5)
+        {
+            reward = -.03f;
+            capacityPenaltyCount++;
+        }
+        if (samples != null) trajectory.Add(((float[])board.Clone(), label, reward));
         return job.Mode == "dagger" && random.NextDouble() < .18 ? label : action;
     }
 
     private void OnHit(Tank target, Projectile shot)
     {
-        if (shot.OwnerTank != self) return;
-        var id = shot.GetInstanceId();
-        if (target == self)
+        if (target != self || shot.OwnerTank != self) return;
+        selfHits++;
+        if (shot.PracticeBounces > 0) reflectedSelfHits++;
+        else if (rules.ShotLife - shot.Life < .025f) muzzleSelfHits++;
+        if (self.Effect != Power.Shield)
         {
-            selfHits++;
-            if (shot.PracticeBounces > 0)
-            {
-                reflectedSelfHits++;
-                lethalReturn |= self.Effect != Power.Shield;
-            }
-            else if (rules.ShotLife-shot.Life < .025f) muzzleSelfHits++;
-            if (burstShots.Contains(id)) burstSelfHits++;
-            if (sideShots.Contains(id)) sideSelfHits++;
+            selfDeathByOwnBullet = true;
+            if (shot.PracticeBounces > 0) reflectedEliminations++;
         }
-        else { if (burstShots.Contains(id)) burstHits++; if (sideShots.Contains(id)) sideHits++; }
     }
 
     private void Advance()
@@ -275,11 +300,10 @@ public partial class CurriculumRollouts : Node
                 if (!prepared) { prepared = true; PrepareDrill(); }
                 playingTicks++;
                 if (self.Effect != Power.None) hadItem[(int)self.Effect] = true;
-                if (IsDodge && startTick >= 0 && playingTicks - startTick == 60 && self.Visible) drillPassed++;
-                if (job.Drill == "self-return" && playingTicks - startTick == 60 && self.Visible)
+                if (IsDodge && startTick >= 0 && playingTicks - startTick == 60 && self.Visible)
                 {
-                    survivedReturn = true;
                     drillPassed++;
+                    dodgeSurvived = true;
                 }
                 hasFired |= self.InFlight > 0;
             }
@@ -288,9 +312,11 @@ public partial class CurriculumRollouts : Node
             int winner = match.State.Winner;
             int result = winner < 0 ? 0 : winner == seat ? 1 : -1;
             if (result > 0) wins++; else if (result < 0) losses++; else draws++;
-            if (lethalReturn) reflectedEliminations++;
-            int reward = job.Drill == "self-return" ? (survivedReturn && !lethalReturn ? 1 : -1)
-                : result - (lethalReturn ? job.SelfReturnPenalty : 0);
+
+            float outcome = IsDodge ? (result < 0 || !dodgeSurvived ? -1f : 1f)
+                : result > 0 ? 1f : result < 0 ? -1f : 0f;
+            if (job.Mode == "ppo" && !IsDodge && result == 0) outcome = -.20f;
+            if (job.Mode == "ppo" && result < 0 && selfDeathByOwnBullet) outcome -= .10f;
             if (samples != null)
                 for (int i = 0; i < trajectory.Count; i++)
                 {
@@ -298,7 +324,7 @@ public partial class CurriculumRollouts : Node
                     bool terminal = i == trajectory.Count - 1;
                     samples.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(step.Board.AsSpan()));
                     samples.Write(step.Action);
-                    samples.Write(terminal ? reward : 0);
+                    samples.Write(step.Reward + (terminal ? outcome : 0f));
                     samples.Write(terminal ? 1 : 0);
                 }
             trajectory.Clear();
@@ -318,16 +344,11 @@ public partial class CurriculumRollouts : Node
                 muzzleSelfHits,
                 reflectedSelfHits,
                 reflectedEliminations,
-                burstHits,
-                burstSelfHits,
-                sideHits,
-                sideSelfHits,
                 hadItem,
                 hasFired,
                 drillRounds,
                 drillPassed,
-                offered = practicePickup.HasValue,
-                firstBurstTick
+                drillPattern
             });
             Callable.From(Next).CallDeferred();
         }
@@ -337,25 +358,30 @@ public partial class CurriculumRollouts : Node
     private void Next()
     {
         match.Changed -= Advance;
-        RemoveChild(match); match.QueueFree();
+        RemoveChild(match);
+        match.QueueFree();
         number++;
         File.WriteAllText(job.Output + ".progress", $"{number}/{job.Matches}");
         if (number < job.Matches) { Setup(); return; }
-        samples?.Dispose(); samples = null;
+        samples?.Dispose();
+        samples = null;
         string resultPath = job.Output + ".json";
         File.WriteAllText(resultPath + ".tmp", JsonSerializer.Serialize(results));
         File.Move(resultPath + ".tmp", resultPath, true);
         Finish();
     }
+
     private async void Finish()
     {
-        // Let deferred scene frees finish before shutting down the native engine.
         await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
         await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
-        learner?.Dispose(); learner = null;
-        opponent?.Dispose(); opponent = null;
+        learner?.Dispose();
+        learner = null;
+        opponent?.Dispose();
+        opponent = null;
         GetTree().Quit();
     }
+
     private void Fail(Exception error) { GD.PushError(error.ToString()); GetTree().Quit(1); }
     public override void _ExitTree() { samples?.Dispose(); learner?.Dispose(); opponent?.Dispose(); }
 }
