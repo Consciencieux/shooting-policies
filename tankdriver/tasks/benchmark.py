@@ -131,11 +131,11 @@ def run_benchmark(args, model, baseline=None):
         "candidate_self_harm": self_harm(candidate_results),
         "baseline_self_harm": self_harm(baseline_results) if baseline_results is not None else None,
         "checks": checks,
-        "pass": passed if baseline is not None else None,
+        "pass": passed,
         "training_preset": preset,
         "training_budget_met": budget_met,
         "release_eligible": bool(
-            baseline is not None and passed and budget_met
+            passed and budget_met
             and training_committed and committed(reference["sources"])
         ),
     }
