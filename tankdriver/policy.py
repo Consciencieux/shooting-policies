@@ -13,7 +13,7 @@ RECORD = np.dtype([("board", "<f4", WIDTH), ("action", "<i4"), ("reward", "<f4")
 
 class Forecast(nn.Module):
     CELL = 96.0
-    HORIZON = 0.8
+    HORIZON = 1.2
     SHOT_SPEED = 330.0
     SHOT_CLEARANCE = 8.0
 
@@ -33,7 +33,7 @@ class Forecast(nn.Module):
         self.register_buffer("vy", vy * self.CELL, persistent=False)
         self.register_buffer("hx", hx * self.CELL, persistent=False)
         self.register_buffer("hy", hy * self.CELL, persistent=False)
-        self.register_buffer("times", torch.arange(1, 17, dtype=torch.float32) * 0.05, persistent=False)
+        self.register_buffer("times", torch.arange(1, 17, dtype=torch.float32) * 0.075, persistent=False)
         self.register_buffer(
             "drive",
             torch.tensor([-1.0, 0.0, 1.0]).repeat_interleave(3)[None, :, None],
@@ -174,11 +174,13 @@ class Forecast(nn.Module):
         rate = torch.where(drive == 0, 1100.0, 900.0)
         path_x, path_y, path_facing = [], [], []
 
-        for _ in range(16):
-            angle = angle + turn * pi * 0.05
-            speed = speed + (target_speed - speed).clamp(-rate * 0.05, rate * 0.05)
-            dx = torch.cos(angle) * speed * 0.05
-            dy = torch.sin(angle) * speed * 0.05
+        dt = 0.075
+        for step in range(1, 17):
+            turn_dt = max(0.0, min(0.25, step * dt) - (step - 1) * dt)
+            angle = angle + turn * pi * turn_dt
+            speed = speed + (target_speed - speed).clamp(-rate * dt, rate * dt)
+            dx = torch.cos(angle) * speed * dt
+            dy = torch.sin(angle) * speed * dt
             wall, _ = self.wall_hit(position_x, position_y, dx, dy, walls, 26.0)
             travelled = torch.sqrt(dx.square() + dy.square()).clamp_min(1e-6)
             fraction = ((wall - 1.0).clamp_min(0.0) / travelled).clamp_max(1.0)
@@ -243,6 +245,11 @@ class Forecast(nn.Module):
             (tank_x[:, :, None, :] - shell_x[:, None, :, :]).square()
             + (tank_y[:, :, None, :] - shell_y[:, None, :, :]).square()
         )
+        incoming_mask = shell_visible[:, None, :, :].to(board.dtype)
+        incoming_clearance = (
+            torch.sqrt(incoming_distance) * incoming_mask
+            + self.CELL * (1.0 - incoming_mask)
+        ).amin(dim=(-1, -2))
         incoming_collision = (
             (incoming_distance <= 26.0 ** 2)
             & shell_visible[:, None, :, :]
@@ -300,6 +307,11 @@ class Forecast(nn.Module):
             (tank_x[:, :, None, :] - launched_x).square()
             + (tank_y[:, :, None, :] - launched_y).square()
         )
+        own_mask = launched_visible.to(board.dtype)
+        own_clearance = (
+            torch.sqrt(own_distance) * own_mask
+            + self.CELL * (1.0 - own_mask)
+        ).amin(dim=(-1, -2))
         own_collision = (own_distance <= 26.0 ** 2) & launched_visible
         own_times = torch.where(
             own_collision,
@@ -316,6 +328,11 @@ class Forecast(nn.Module):
         without_fire = self.first_hit(incoming_times, shield)
         with_fire = self.first_hit(torch.cat((incoming_times, own_times), dim=-1), shield)
         hit_time = torch.stack((without_fire, with_fire), dim=-1).reshape(batch, 18)
+        with_fire_clearance = torch.minimum(incoming_clearance, own_clearance)
+        clearance = torch.stack(
+            (incoming_clearance, with_fire_clearance),
+            dim=-1,
+        ).reshape(batch, 18).clamp(min=0.0, max=self.CELL) / self.CELL
 
         aim_distance = (
             (launched_x[:, :, :, None, :] - enemy_x[:, None, None, :, None]).square()
@@ -334,7 +351,7 @@ class Forecast(nn.Module):
         ).amin(dim=-1)
         aim = aim_times.amin(dim=-1).amin(dim=-1)
         aim = torch.where(board[:, 49:50] > 0.5, aim, torch.full_like(aim, self.HORIZON))
-        return torch.cat((hit_time.clamp_max(0.8) / 0.8, 1 - aim / 0.8), dim=1)
+        return torch.cat((hit_time.clamp_max(self.HORIZON) / self.HORIZON, clearance, 1.0 - aim / self.HORIZON), dim=1)
 
 
 class Driver(nn.Module):
@@ -353,7 +370,7 @@ class Driver(nn.Module):
             nn.Linear(24, 12),
         )
         self.body = nn.Sequential(
-            nn.Linear(40 + 30 + 14 + 48 + 60 + 27, 192),
+            nn.Linear(40 + 30 + 14 + 48 + 60 + 45, 192),
             nn.LayerNorm(192),
             nn.SiLU(),
             nn.Linear(192, 128),

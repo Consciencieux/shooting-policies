@@ -327,7 +327,7 @@ def quota_counts(batch):
     return counts
 
 
-def ppo(model, optimizer, datasets, board=None):
+def ppo(model, optimizer, datasets, board=None, entropy_weight=PPO.entropy_weight):
     started = monotonic()
     names = list(SAMPLING_QUOTAS)
     groups = [prepare_advantages(model, datasets[name]) for name in names]
@@ -389,7 +389,7 @@ def ppo(model, optimizer, datasets, board=None):
                     ratio.clamp(1 - PPO.clip, 1 + PPO.clip) * advantage,
                 ).mean()
                 value_loss = F.mse_loss(model.value(features.detach()).ravel(), returns)
-                loss = policy_loss + PPO.value_weight * value_loss - PPO.entropy_weight * distribution.entropy().mean()
+                loss = policy_loss + PPO.value_weight * value_loss - entropy_weight * distribution.entropy().mean()
                 if not torch.isfinite(loss):
                     raise FloatingPointError("PPO produced a non-finite loss")
                 optimizer.zero_grad()
@@ -416,7 +416,7 @@ def ppo(model, optimizer, datasets, board=None):
     sampled = dict(zip(names, used))
     print(
         f"策略更新完成，共 {actual_updates} 批次，平均损失 {total_loss / actual_updates:.4f}，"
-        f"决策帧配额 {sampled}，耗时 {monotonic() - started:.1f} 秒",
+        f"entropy_weight {entropy_weight:.4f}，决策帧配额 {sampled}，耗时 {monotonic() - started:.1f} 秒",
         flush=True,
     )
     return {
@@ -580,7 +580,12 @@ def train(args, parser):
         datasets = collect_training(args, folder / "rollouts", rollout_policy, history, iteration)
         if iteration == 1 and not args.resume:
             warmup_critic(model, datasets)
-        metrics = ppo(model, optimizer, datasets, args.board)
+        if args.iterations <= 1:
+            entropy_weight = PPO.entropy_weight
+        else:
+            progress = (iteration - 1) / (args.iterations - 1)
+            entropy_weight = PPO.entropy_weight + (0.001 - PPO.entropy_weight) * progress
+        metrics = ppo(model, optimizer, datasets, args.board, entropy_weight=entropy_weight)
         record_ppo(folder, metrics, args.matches)
 
         candidate = folder / "driver.onnx"
