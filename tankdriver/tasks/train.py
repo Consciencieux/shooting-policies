@@ -242,14 +242,7 @@ def imitate(model, data, epochs, board=None):
         for epoch in range(epochs):
             epoch_loss = 0.
             for step, indices in enumerate(batches(len(x)), 1):
-                heads = model.heads(model.features(x[indices]))
-                labels = action[indices].long()
-                loss = torch.stack([
-                    F.cross_entropy(head, label)
-                    for head, label in zip(heads, (
-                        labels // 6, labels // 2 % 3, labels % 2,
-                    ))
-                ]).sum()
+                loss = F.cross_entropy(model.logits(model.features(x[indices])), action[indices].long())
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
