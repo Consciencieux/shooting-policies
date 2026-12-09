@@ -179,11 +179,11 @@ class Forecast(nn.Module):
             speed = speed + (target_speed - speed).clamp(-rate * 0.05, rate * 0.05)
             dx = torch.cos(angle) * speed * 0.05
             dy = torch.sin(angle) * speed * 0.05
-            wall_distance, _ = self.wall_hit(position_x, position_y, dx, dy, walls, 26.0)
-            blocked = wall_distance <= torch.sqrt(dx.square() + dy.square())
-            position_x = torch.where(blocked, position_x, position_x + dx)
-            position_y = torch.where(blocked, position_y, position_y + dy)
-            speed = torch.where(blocked, torch.zeros_like(speed), speed)
+            wall, _ = self.wall_hit(position_x, position_y, dx, dy, walls, 26.0)
+            travelled = torch.sqrt(dx.square() + dy.square()).clamp_min(1e-6)
+            fraction = ((wall - 1.0).clamp_min(0.0) / travelled).clamp_max(1.0)
+            position_x = position_x + dx * fraction
+            position_y = position_y + dy * fraction
             path_x.append(position_x)
             path_y.append(position_y)
             path_facing.append(angle)
@@ -360,7 +360,11 @@ class Driver(nn.Module):
             nn.SiLU(),
         )
         self.actor = nn.Linear(128, 18)
-        self.critic = nn.Linear(128, 1)
+        self.critic = nn.Sequential(
+            nn.Linear(128, 64),
+            nn.SiLU(),
+            nn.Linear(64, 1),
+        )
 
     def features(self, board):
         batch = board.shape[0]

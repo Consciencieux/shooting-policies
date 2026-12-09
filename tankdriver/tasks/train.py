@@ -242,7 +242,7 @@ def imitate(model, data, epochs, board=None):
         for epoch in range(epochs):
             epoch_loss = 0.
             for step, indices in enumerate(batches(len(x)), 1):
-                loss = F.cross_entropy(model.logits(model.features(x[indices])), action[indices].long())
+                loss = F.cross_entropy(model.logits(model.features(x[indices])), action[indices].long(), label_smoothing=0.05)
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
@@ -254,6 +254,44 @@ def imitate(model, data, epochs, board=None):
         if board:
             board.close()
     print(f"模仿预训练完成，共 {len(x)} 步，末轮平均损失 {final_loss:.4f}", flush=True)
+
+
+def discounted_returns(reward, end):
+    rewards = reward.detach().cpu().numpy().astype(np.float32, copy=False)
+    terminals = end.detach().cpu().numpy()
+    returns = np.empty_like(rewards)
+    next_return = 0.0
+    for index in reversed(range(len(rewards))):
+        next_return = float(rewards[index]) + PPO.discount * next_return * (1.0 - float(terminals[index]))
+        returns[index] = next_return
+    return torch.from_numpy(returns)
+
+
+def warmup_critic(model, datasets, epochs=3):
+    feature_groups, return_groups = [], []
+    with torch.no_grad():
+        for x, _, reward, end in datasets.values():
+            returns = discounted_returns(reward, end)
+            features = torch.cat([model.features(part) for part in x.split(512)])
+            feature_groups.append(features)
+            return_groups.append(returns)
+    features = torch.cat(feature_groups)
+    returns = torch.cat(return_groups)
+    optimizer = torch.optim.Adam(model.critic.parameters(), lr=0.001)
+    for epoch in range(epochs):
+        epoch_loss = 0.0
+        count = 0
+        for indices in batches(len(features)):
+            loss = F.mse_loss(model.value(features[indices]).ravel(), returns[indices])
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            epoch_loss += float(loss.detach())
+            count += 1
+        print(
+            f"Critic 预热 {epoch + 1}/{epochs}，平均损失 {epoch_loss / max(1, count):.4f}",
+            flush=True,
+        )
 
 
 def prepare_advantages(model, data):
@@ -294,26 +332,41 @@ def ppo(model, optimizer, datasets, board=None):
     names = list(SAMPLING_QUOTAS)
     groups = [prepare_advantages(model, datasets[name]) for name in names]
     total_frames = sum(len(group["x"]) for group in groups)
-    all_advantages = torch.cat([group["advantage"] for group in groups])
-    mean, std = all_advantages.mean(), all_advantages.std() + 1e-6
     for group in groups:
-        group["advantage"] = (group["advantage"] - mean) / std
+        advantage = group["advantage"]
+        group["advantage"] = (advantage - advantage.mean()) / (advantage.std() + 1e-6)
 
     minimum_steps = math.ceil(total_frames / PPO.batch_size)
     steps = max(5, math.ceil(minimum_steps / 5) * 5)
-    updates = PPO.epochs * steps
+    planned_updates = PPO.epochs * steps
     if board:
-        board.open("策略更新 (PPO)", [("ppo", "训练批次", "按决策帧配比采样", updates)])
-    total_loss = 0.
+        board.open("策略更新 (PPO)", [("ppo", "训练批次", "按决策帧配比采样", planned_updates)])
+    total_loss = 0.0
+    actual_updates = 0
     used = [0, 0, 0, 0]
     try:
         for epoch in range(PPO.epochs):
-            for step in range(steps):
-                counts = quota_counts(step)
-                used = [a + b for a, b in zip(used, counts)]
+            epoch_counts = [quota_counts(step) for step in range(steps)]
+            index_pools = []
+            for group_index, group in enumerate(groups):
+                demand = sum(counts[group_index] for counts in epoch_counts)
+                remaining = demand
+                chunks = []
+                while remaining:
+                    permutation = torch.randperm(len(group["x"]))
+                    take = min(remaining, len(permutation))
+                    chunks.append(permutation[:take])
+                    remaining -= take
+                index_pools.append(torch.cat(chunks))
+
+            offsets = [0] * len(groups)
+            epoch_kls = []
+            for step, counts in enumerate(epoch_counts):
                 x_parts, action_parts, old_parts, advantage_parts, return_parts = [], [], [], [], []
-                for group, count in zip(groups, counts):
-                    indices = torch.randint(len(group["x"]), (count,))
+                for group_index, (group, count) in enumerate(zip(groups, counts)):
+                    offset = offsets[group_index]
+                    indices = index_pools[group_index][offset:offset + count]
+                    offsets[group_index] += count
                     x_parts.append(group["x"][indices])
                     action_parts.append(group["action"][indices])
                     old_parts.append(group["old"][indices])
@@ -328,12 +381,14 @@ def ppo(model, optimizer, datasets, board=None):
 
                 features = model.features(x)
                 distribution = torch.distributions.Categorical(logits=model.logits(features))
-                ratio = (distribution.log_prob(action) - old).exp()
+                log_prob = distribution.log_prob(action)
+                approx_kl = (old - log_prob).detach().mean()
+                ratio = (log_prob - old).exp()
                 policy_loss = -torch.minimum(
                     ratio * advantage,
                     ratio.clamp(1 - PPO.clip, 1 + PPO.clip) * advantage,
                 ).mean()
-                value_loss = F.mse_loss(model.value(features).ravel(), returns)
+                value_loss = F.mse_loss(model.value(features.detach()).ravel(), returns)
                 loss = policy_loss + PPO.value_weight * value_loss - PPO.entropy_weight * distribution.entropy().mean()
                 if not torch.isfinite(loss):
                     raise FloatingPointError("PPO produced a non-finite loss")
@@ -341,22 +396,33 @@ def ppo(model, optimizer, datasets, board=None):
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), PPO.max_gradient)
                 optimizer.step()
+                actual_updates += 1
+                used = [a + b for a, b in zip(used, counts)]
                 total_loss += float(loss.detach())
+                epoch_kls.append(float(approx_kl))
                 if board:
                     board.set("ppo", epoch * steps + step + 1, f"第 {epoch + 1}/{PPO.epochs} 轮")
+
+            mean_kl = sum(epoch_kls) / len(epoch_kls)
+            if mean_kl > 0.03:
+                print(
+                    f"PPO KL 早停：第 {epoch + 1}/{PPO.epochs} 轮平均 approx_kl={mean_kl:.5f} > 0.03",
+                    flush=True,
+                )
+                break
     finally:
         if board:
             board.close()
     sampled = dict(zip(names, used))
     print(
-        f"策略更新完成，共 {updates} 批次，平均损失 {total_loss / updates:.4f}，"
+        f"策略更新完成，共 {actual_updates} 批次，平均损失 {total_loss / actual_updates:.4f}，"
         f"决策帧配额 {sampled}，耗时 {monotonic() - started:.1f} 秒",
         flush=True,
     )
     return {
         "sampled_decisions": total_frames,
-        "optimizer_updates": updates,
-        "update_decisions": updates * PPO.batch_size,
+        "optimizer_updates": actual_updates,
+        "update_decisions": actual_updates * PPO.batch_size,
         "sampled_by_category": {name: len(datasets[name][0]) for name in names},
         "update_by_category": sampled,
     }
@@ -512,6 +578,8 @@ def train(args, parser):
         rollout_policy = folder / "policy.onnx"
         export(model, rollout_policy, torch.zeros(699))
         datasets = collect_training(args, folder / "rollouts", rollout_policy, history, iteration)
+        if iteration == 1 and not args.resume:
+            warmup_critic(model, datasets)
         metrics = ppo(model, optimizer, datasets, args.board)
         record_ppo(folder, metrics, args.matches)
 
