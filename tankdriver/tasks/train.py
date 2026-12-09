@@ -2,7 +2,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
-import math
 import os
 from pathlib import Path
 import shutil
@@ -12,7 +11,6 @@ from time import monotonic
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from tankdriver.arena import Scenario, evaluate, evaluate_builtin, prepare_game, rollout
 from tankdriver.experiment import (
@@ -22,21 +20,21 @@ from tankdriver.experiment import (
 from tankdriver.paths import ROOT
 from tankdriver.policy import Driver, RECORD, export
 from tankdriver.progress import Progress, Tally
+from tankdriver.ppo import (
+    IMITATION_EPOCHS, LEARNING_RATE, SAMPLING_QUOTAS, batches,
+    discounted_returns, imitate, ppo, prepare_advantages, quota_counts,
+    warmup_critic,
+)
+from tankdriver.selection import (
+    DODGE_SELECTION_PAIRS, FIXED_OPPONENTS, MODES, SELECTION_PAIRS,
+    SELECTION_SEED, dodge_rate, dodge_scenario, evaluate_selection,
+    fixed_scenarios, load_archive_self_harm, offensive_scenarios,
+    opponent_scenarios, ranking, report_rank, rule_rows, selection_metrics,
+    selection_scenarios, self_harm_rate,
+)
 
 
-LEARNING_RATE = .00018
-IMITATION_EPOCHS = (16, 12)
-SELECTION_SEED = 4_000_000
-SELECTION_PAIRS = 8
 MAX_HISTORY = 8
-SAMPLING_QUOTAS = {
-    "history": .40,
-    "offensive": .20,
-    "fixed": .20,
-    "dodge": .20,
-}
-FIXED_OPPONENTS = ("guard", "ambush")
-MODES = (("classic", False), ("items", True))
 
 
 def default_game():
@@ -79,34 +77,6 @@ def distribute_pairs(scenarios, pair_count, offset=0):
     for pair in range(pair_count):
         counts[(pair + offset) % len(scenarios)] += 1
     return [(scenario, count * 2) for scenario, count in zip(scenarios, counts) if count]
-
-
-def opponent_scenarios(opponent, prefix):
-    return [
-        Scenario(f"{prefix}-{label}", "policy", items, opponent=opponent)
-        for label, items in MODES
-    ]
-
-
-def offensive_scenarios():
-    return (
-        Scenario("hard-classic", "hard", False),
-        Scenario("coach-classic", "coach", False),
-        Scenario("hard-items", "hard", True),
-        Scenario("coach-items", "coach", True),
-    )
-
-
-def fixed_scenarios():
-    return tuple(
-        Scenario(f"{rival}-{label}", rival, items)
-        for rival in FIXED_OPPONENTS
-        for label, items in MODES
-    )
-
-
-def dodge_scenario():
-    return (Scenario("dodge-mixed", "idle", drill="dodge", seconds=2),)
 
 
 def unique_opponents(history, archive=None):
@@ -225,267 +195,8 @@ def collect_training(args, folder, model, history, iteration, mode="ppo"):
     return datasets
 
 
-def batches(count, size=256):
-    return torch.randperm(count).split(size)
-
-
-def imitate(model, data, epochs, board=None):
-    x, action, _, _ = data
-    if not len(x) or epochs < 1:
-        raise RuntimeError("Imitation received no decisions")
-    optimizer = torch.optim.Adam(model.parameters(), lr=.002)
-    steps = math.ceil(len(x) / PPO.batch_size)
-    if board:
-        board.open("Guide 模仿预训练", [("fit", "训练批次", f"{len(x)} 个决策帧", epochs * steps)])
-    final_loss = 0.
-    try:
-        for epoch in range(epochs):
-            epoch_loss = 0.
-            for step, indices in enumerate(batches(len(x)), 1):
-                loss = F.cross_entropy(model.logits(model.features(x[indices])), action[indices].long(), label_smoothing=0.05)
-                optimizer.zero_grad()
-                loss.backward()
-                optimizer.step()
-                epoch_loss += float(loss.detach())
-                if board:
-                    board.set("fit", epoch * steps + step, f"第 {epoch + 1}/{epochs} 轮")
-            final_loss = epoch_loss / steps
-    finally:
-        if board:
-            board.close()
-    print(f"模仿预训练完成，共 {len(x)} 步，末轮平均损失 {final_loss:.4f}", flush=True)
-
-
-def discounted_returns(reward, end):
-    rewards = reward.detach().cpu().numpy().astype(np.float32, copy=False)
-    terminals = end.detach().cpu().numpy()
-    returns = np.empty_like(rewards)
-    next_return = 0.0
-    for index in reversed(range(len(rewards))):
-        next_return = float(rewards[index]) + PPO.discount * next_return * (1.0 - float(terminals[index]))
-        returns[index] = next_return
-    return torch.from_numpy(returns)
-
-
-def warmup_critic(model, datasets, epochs=3):
-    feature_groups, return_groups = [], []
-    with torch.no_grad():
-        for x, _, reward, end in datasets.values():
-            returns = discounted_returns(reward, end)
-            features = torch.cat([model.features(part) for part in x.split(512)])
-            feature_groups.append(features)
-            return_groups.append(returns)
-    features = torch.cat(feature_groups)
-    returns = torch.cat(return_groups)
-    optimizer = torch.optim.Adam(model.critic.parameters(), lr=0.001)
-    for epoch in range(epochs):
-        epoch_loss = 0.0
-        count = 0
-        for indices in batches(len(features)):
-            loss = F.mse_loss(model.value(features[indices]).ravel(), returns[indices])
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            epoch_loss += float(loss.detach())
-            count += 1
-        print(
-            f"Critic 预热 {epoch + 1}/{epochs}，平均损失 {epoch_loss / max(1, count):.4f}",
-            flush=True,
-        )
-
-
-def prepare_advantages(model, data):
-    x, action, reward, end = data
-    if not len(x):
-        raise RuntimeError("PPO category contains no decision frames")
-    with torch.no_grad():
-        features = torch.cat([model.features(part) for part in x.split(512)])
-        value = model.value(features).squeeze(-1)
-        old = model.logits(features).log_softmax(-1).gather(1, action.long()[:, None]).ravel()
-        advantages = np.zeros(len(x), np.float32)
-        values = value.numpy()
-        terminal = end.numpy()
-        rewards = reward.numpy()
-        accumulator = next_value = 0.
-        for index in reversed(range(len(x))):
-            live = 1 - terminal[index]
-            delta = rewards[index] + PPO.discount * next_value * live - values[index]
-            accumulator = delta + PPO.discount * PPO.gae_lambda * accumulator * live
-            advantages[index] = accumulator
-            next_value = values[index]
-        advantage = torch.from_numpy(advantages)
-        returns = advantage + value
-    return {"x": x, "action": action.long(), "old": old, "advantage": advantage, "returns": returns}
-
-
-def quota_counts(batch):
-    counts = [int(PPO.batch_size * SAMPLING_QUOTAS[name]) for name in SAMPLING_QUOTAS]
-    remainder = PPO.batch_size - sum(counts)
-    order = [0, 1, 2, 3, 0]
-    for extra in range(remainder):
-        counts[order[(batch + extra) % len(order)]] += 1
-    return counts
-
-
-def ppo(model, optimizer, datasets, board=None, entropy_weight=PPO.entropy_weight):
-    started = monotonic()
-    names = list(SAMPLING_QUOTAS)
-    groups = [prepare_advantages(model, datasets[name]) for name in names]
-    total_frames = sum(len(group["x"]) for group in groups)
-    for group in groups:
-        advantage = group["advantage"]
-        group["advantage"] = (advantage - advantage.mean()) / (advantage.std() + 1e-6)
-
-    minimum_steps = math.ceil(total_frames / PPO.batch_size)
-    steps = max(5, math.ceil(minimum_steps / 5) * 5)
-    planned_updates = PPO.epochs * steps
-    if board:
-        board.open("策略更新 (PPO)", [("ppo", "训练批次", "按决策帧配比采样", planned_updates)])
-    total_loss = 0.0
-    actual_updates = 0
-    used = [0, 0, 0, 0]
-    try:
-        for epoch in range(PPO.epochs):
-            epoch_counts = [quota_counts(step) for step in range(steps)]
-            index_pools = []
-            for group_index, group in enumerate(groups):
-                demand = sum(counts[group_index] for counts in epoch_counts)
-                remaining = demand
-                chunks = []
-                while remaining:
-                    permutation = torch.randperm(len(group["x"]))
-                    take = min(remaining, len(permutation))
-                    chunks.append(permutation[:take])
-                    remaining -= take
-                index_pools.append(torch.cat(chunks))
-
-            offsets = [0] * len(groups)
-            epoch_kls = []
-            for step, counts in enumerate(epoch_counts):
-                x_parts, action_parts, old_parts, advantage_parts, return_parts = [], [], [], [], []
-                for group_index, (group, count) in enumerate(zip(groups, counts)):
-                    offset = offsets[group_index]
-                    indices = index_pools[group_index][offset:offset + count]
-                    offsets[group_index] += count
-                    x_parts.append(group["x"][indices])
-                    action_parts.append(group["action"][indices])
-                    old_parts.append(group["old"][indices])
-                    advantage_parts.append(group["advantage"][indices])
-                    return_parts.append(group["returns"][indices])
-                order = torch.randperm(PPO.batch_size)
-                x = torch.cat(x_parts)[order]
-                action = torch.cat(action_parts)[order]
-                old = torch.cat(old_parts)[order]
-                advantage = torch.cat(advantage_parts)[order]
-                returns = torch.cat(return_parts)[order]
-
-                features = model.features(x)
-                distribution = torch.distributions.Categorical(logits=model.logits(features))
-                log_prob = distribution.log_prob(action)
-                approx_kl = (old - log_prob).detach().mean()
-                ratio = (log_prob - old).exp()
-                policy_loss = -torch.minimum(
-                    ratio * advantage,
-                    ratio.clamp(1 - PPO.clip, 1 + PPO.clip) * advantage,
-                ).mean()
-                value_loss = F.mse_loss(model.value(features.detach()).ravel(), returns)
-                loss = policy_loss + PPO.value_weight * value_loss - entropy_weight * distribution.entropy().mean()
-                if not torch.isfinite(loss):
-                    raise FloatingPointError("PPO produced a non-finite loss")
-                optimizer.zero_grad()
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), PPO.max_gradient)
-                optimizer.step()
-                actual_updates += 1
-                used = [a + b for a, b in zip(used, counts)]
-                total_loss += float(loss.detach())
-                epoch_kls.append(float(approx_kl))
-                if board:
-                    board.set("ppo", epoch * steps + step + 1, f"第 {epoch + 1}/{PPO.epochs} 轮")
-
-            mean_kl = sum(epoch_kls) / len(epoch_kls)
-            if mean_kl > 0.03:
-                print(
-                    f"PPO KL 早停：第 {epoch + 1}/{PPO.epochs} 轮平均 approx_kl={mean_kl:.5f} > 0.03",
-                    flush=True,
-                )
-                break
-    finally:
-        if board:
-            board.close()
-    sampled = dict(zip(names, used))
-    print(
-        f"策略更新完成，共 {actual_updates} 批次，平均损失 {total_loss / actual_updates:.4f}，"
-        f"entropy_weight {entropy_weight:.4f}，决策帧配额 {sampled}，耗时 {monotonic() - started:.1f} 秒",
-        flush=True,
-    )
-    return {
-        "sampled_decisions": total_frames,
-        "optimizer_updates": actual_updates,
-        "update_decisions": actual_updates * PPO.batch_size,
-        "sampled_by_category": {name: len(datasets[name][0]) for name in names},
-        "update_by_category": sampled,
-    }
-
-
-def dodge_rate(report):
-    row = report["dodge-mixed"]
-    return row["drillPassed"] / max(1, row["drillRounds"])
-
-
-def guard_majority(report):
-    return all(
-        report[f"{rival}-{mode}"]["wins"] * 2 > report[f"{rival}-{mode}"]["matches"]
-        for rival in FIXED_OPPONENTS
-        for mode, _ in MODES
-    )
-
-
-def ranking(report, starting_dodge):
-    fixed_ok = guard_majority(report)
-    dodge_ok = dodge_rate(report) >= starting_dodge
-    history_rows = [row for name, row in report.items() if name.startswith("history-")]
-    history_wins = sum(row["wins"] for row in history_rows)
-    history_matches = sum(row["matches"] for row in history_rows)
-    history_rate = history_wins / max(1, history_matches)
-    rule_wins = sum(
-        row["wins"] for name, row in report.items()
-        if not name.startswith("history-") and name != "dodge-mixed"
-    )
-    return (fixed_ok and dodge_ok, history_rate, report["dodge-mixed"]["drillPassed"], rule_wins)
-
-
-def selection_scenarios(history, archive):
-    rivals = unique_opponents(history, archive)
-    history = tuple(
-        scenario
-        for index, path in enumerate(rivals)
-        for scenario in opponent_scenarios(path, f"history-{index}")
-    )
-    return history + offensive_scenarios() + fixed_scenarios() + dodge_scenario()
-
-
-def evaluate_selection(args, model, folder, history, archive, title):
-    report = evaluate(
-        args, folder, model,
-        selection_scenarios(history, archive),
-        SELECTION_PAIRS, SELECTION_SEED, goal=5, title=title,
-    )
-    return report
-
-
-def report_rank(title, report, rank, selected, elapsed):
-    gate = "通过" if rank[0] else "未通过"
-    print(
-        f"{title}  固定点位与躲弹门禁 {gate}，history 胜率 {rank[1]:.1%}，"
-        f"混合躲弹 {report['dodge-mixed']['drillPassed']}/{report['dodge-mixed']['drillRounds']}，"
-        f"规则对手胜场 {rank[3]}，当前最佳 {selected}，本轮耗时 {elapsed:.1f} 秒",
-        flush=True,
-    )
-
-
 def save_checkpoint(path, model, optimizer, iteration, best_rank, selected, history,
-                    baseline_report, rng):
+                    baseline_report, rng, tracking):
     torch.save({
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
@@ -495,12 +206,19 @@ def save_checkpoint(path, model, optimizer, iteration, best_rank, selected, hist
         "history": [str(item.relative_to(path.parents[3])) for item in history],
         "baseline_report": baseline_report,
         "rng": rng,
+        "tracking": tracking,
     }, path)
 
 
 def train(args, parser):
     work = args.run / "candidate" / "work"
     work.mkdir(parents=True, exist_ok=True)
+    archive_self_harm, archive_summary_path = load_archive_self_harm(args.archive)
+    if args.archive is not None and archive_self_harm is None:
+        print(
+            f"archive 自伤基线缺失或无效：{archive_summary_path}；对应两项门禁将不通过",
+            flush=True,
+        )
     record_run(args, "tankdriver.tasks.train", inputs={
         key: file_reference(value)
         for key, value in {
@@ -512,13 +230,26 @@ def train(args, parser):
             "learning_rate": LEARNING_RATE,
             "imitation_epochs": IMITATION_EPOCHS,
             "selection_seed": SELECTION_SEED,
-            "selection_pairs": SELECTION_PAIRS,
+            "selection_pairs": {"default": SELECTION_PAIRS, "dodge-mixed": DODGE_SELECTION_PAIRS},
             "sampling_quotas": SAMPLING_QUOTAS,
             "history_pool_size": MAX_HISTORY,
+            "selection_archive_self_harm": {
+                "source": file_reference(archive_summary_path)
+                if archive_summary_path is not None and archive_summary_path.is_file() else None,
+                "rates_per_100": archive_self_harm,
+            },
             "reward": {
                 "win": 1.0, "loss": -1.0, "dodge_pass": 1.0, "dodge_hit": -1.0,
-                "ppo_draw": -0.20, "full_capacity_fire": -0.03,
-                "full_capacity_fire_game_cap": -0.15, "lethal_self_hit": -0.10,
+                "ppo_draw": -0.80,
+                "stationary_no_threat": {
+                    "max_speed": 15, "threat_radius": 160, "after_decisions": 30,
+                    "penalty_per_decision": -0.005, "cap_per_match": -0.30,
+                },
+                "crowded_fire": {
+                    "minimum_in_flight": 3, "penalty_per_shot": -0.02,
+                    "cap_per_match": -0.12,
+                },
+                "lethal_self_hit": -0.10,
             },
         })
 
@@ -534,11 +265,38 @@ def train(args, parser):
         optimizer.load_state_dict(state["optimizer"])
         torch.set_rng_state(state["rng"])
         start = state["iteration"] + 1
-        best_rank = tuple(state["best_rank"])
         selected = args.run / state["selected"]
         history = [args.run / path for path in state["history"]]
         baseline_report = state["baseline_report"]
         starting_dodge = dodge_rate(baseline_report)
+        tracking = state.get("tracking")
+        if tracking is None:
+            resume_report = evaluate_selection(
+                args, selected, work / "selection-resume", history, args.archive, "resume",
+            )
+            best_rank = ranking(resume_report, starting_dodge, archive_self_harm)
+            best_checkpoint = selected.with_suffix(".pt")
+            score = selection_metrics(resume_report, starting_dodge, archive_self_harm)
+            best_rule_wins = score["rule_wins"]
+            best_archive_rate = score["archive_rate"]
+            best_core_score = score["core_score"]
+            previous_core_score = best_core_score
+            core_down_streak = weak_rule_streak = weak_dodge_streak = 0
+            readback_count = 0
+            last_readback_iteration = -2
+            print("旧断点已按固定考卷重评，退化计数从当前模型重新累计", flush=True)
+        else:
+            best_rank = tuple(state["best_rank"])
+            best_checkpoint = Path(tracking["best_checkpoint"])
+            best_rule_wins = tracking["best_rule_wins"]
+            best_archive_rate = tracking["best_archive_rate"]
+            best_core_score = tracking["best_core_score"]
+            previous_core_score = tracking["previous_core_score"]
+            core_down_streak = tracking["core_down_streak"]
+            weak_rule_streak = tracking["weak_rule_streak"]
+            weak_dodge_streak = tracking["weak_dodge_streak"]
+            readback_count = tracking["readback_count"]
+            last_readback_iteration = tracking["last_readback_iteration"]
     else:
         if args.init:
             try:
@@ -566,9 +324,21 @@ def train(args, parser):
             args, warm, work / "selection-start", [warm], args.archive, "start",
         )
         starting_dodge = dodge_rate(baseline_report)
-        best_rank = ranking(baseline_report, starting_dodge)
+        best_rank = ranking(baseline_report, starting_dodge, archive_self_harm)
         selected = warm
-        report_rank("start", baseline_report, best_rank, selected.relative_to(args.run), 0.)
+        best_checkpoint = warm_weights
+        score = selection_metrics(baseline_report, starting_dodge, archive_self_harm)
+        best_rule_wins = score["rule_wins"]
+        best_archive_rate = score["archive_rate"]
+        best_core_score = score["core_score"]
+        previous_core_score = best_core_score
+        core_down_streak = weak_rule_streak = weak_dodge_streak = 0
+        readback_count = 0
+        last_readback_iteration = -2
+        report_rank(
+            "start", baseline_report, best_rank, selected.relative_to(args.run), 0.,
+            starting_dodge, archive_self_harm,
+        )
 
     for iteration in range(start, args.iterations + 1):
         started = monotonic()
@@ -585,8 +355,8 @@ def train(args, parser):
         else:
             progress = (iteration - 1) / (args.iterations - 1)
             entropy_weight = PPO.entropy_weight + (0.001 - PPO.entropy_weight) * progress
-        metrics = ppo(model, optimizer, datasets, args.board, entropy_weight=entropy_weight)
-        record_ppo(folder, metrics, args.matches)
+        ppo_metrics = ppo(model, optimizer, datasets, args.board, entropy_weight=entropy_weight)
+        record_ppo(folder, ppo_metrics, args.matches)
 
         candidate = folder / "driver.onnx"
         candidate_weights = folder / "driver.pt"
@@ -596,19 +366,95 @@ def train(args, parser):
             args, candidate, folder / "selection", history, args.archive,
             f"iter-{iteration:03d}",
         )
-        rank = ranking(report, starting_dodge)
-        if rank > best_rank:
-            selected = candidate
-            best_rank = rank
-            history.append(candidate)
-            history = history[-MAX_HISTORY:]
+        rank = ranking(report, starting_dodge, archive_self_harm)
+        score = selection_metrics(report, starting_dodge, archive_self_harm)
+        current_rule_wins = score["rule_wins"]
+        current_archive_rate = score["archive_rate"]
+        current_core_score = score["core_score"]
+        current_dodge_rate = dodge_rate(report)
+
+        weak_rule_streak = (
+            weak_rule_streak + 1 if current_rule_wins < best_rule_wins * .90 else 0
+        )
+        weak_dodge_streak = (
+            weak_dodge_streak + 1 if current_dodge_rate < starting_dodge else 0
+        )
+        if current_core_score < previous_core_score:
+            core_down_streak += 1
+        else:
+            core_down_streak = 0
+
+        redline_reasons = []
+        if current_rule_wins < best_rule_wins * .80:
+            redline_reasons.append("rule_wins 单轮下跌超过20%")
+        if (
+            current_archive_rate is not None
+            and best_archive_rate is not None
+            and current_archive_rate < best_archive_rate - .15
+        ):
+            redline_reasons.append("archive 胜率单轮下跌超过15个百分点")
+        if weak_rule_streak >= 3 and weak_dodge_streak >= 3:
+            redline_reasons.append("连续3轮 rule_wins 与 dodge 均未恢复")
+        if ppo_metrics["mean_entropy"] < .2 and core_down_streak >= 2:
+            redline_reasons.append("mean_entropy低于0.2且core_score连续下滑")
+
+        restored = False
+        if redline_reasons:
+            if readback_count < 1 and iteration - last_readback_iteration > 1:
+                model.load_state_dict(torch.load(best_checkpoint, weights_only=True))
+                optimizer.state.clear()
+                for group in optimizer.param_groups:
+                    group["lr"] *= .5
+                readback_count += 1
+                last_readback_iteration = iteration
+                restored = True
+                core_down_streak = weak_rule_streak = weak_dodge_streak = 0
+                previous_core_score = best_core_score
+                print(
+                    f"训练退化读档：{'；'.join(redline_reasons)}；回退至 {best_checkpoint}，"
+                    f"学习率减半至 {optimizer.param_groups[0]['lr']:.8f}，优化器状态已重置",
+                    flush=True,
+                )
+            else:
+                previous_core_score = current_core_score
+                print(
+                    f"训练退化红线：{'；'.join(redline_reasons)}；本次读档已用尽或仍在冷却期",
+                    flush=True,
+                )
+        else:
+            if rank > best_rank:
+                selected = candidate
+                best_rank = rank
+                best_checkpoint = candidate_weights
+            if current_core_score > best_core_score or iteration % 2 == 0:
+                history.append(candidate)
+                history = history[-MAX_HISTORY:]
+            best_rule_wins = max(best_rule_wins, current_rule_wins)
+            if current_archive_rate is not None:
+                best_archive_rate = max(best_archive_rate or 0.0, current_archive_rate)
+            best_core_score = max(best_core_score, current_core_score)
+            previous_core_score = current_core_score
+
         report_rank(
             f"iter-{iteration:03d}", report, rank, selected.relative_to(args.run),
-            monotonic() - started,
+            monotonic() - started, starting_dodge, archive_self_harm,
+            ppo_metrics, redline_reasons, restored,
         )
+        tracking = {
+            "best_checkpoint": str(best_checkpoint.resolve()),
+            "best_rule_wins": best_rule_wins,
+            "best_archive_rate": best_archive_rate,
+            "best_core_score": best_core_score,
+            "previous_core_score": previous_core_score,
+            "core_down_streak": core_down_streak,
+            "weak_rule_streak": weak_rule_streak,
+            "weak_dodge_streak": weak_dodge_streak,
+            "readback_count": readback_count,
+            "last_readback_iteration": last_readback_iteration,
+        }
         save_checkpoint(
             folder / "resume.pt", model, optimizer, iteration, best_rank, selected,
-            history, baseline_report, torch.get_rng_state(),
+            history, baseline_report, torch.get_rng_state(), tracking,
         )
 
     selected_weights = selected.with_suffix(".pt")

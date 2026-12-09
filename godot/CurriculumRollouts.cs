@@ -23,6 +23,7 @@ public partial class CurriculumRollouts : Node
     private int number, round, seat, wins, losses, draws, selfHits, muzzleSelfHits;
     private int reflectedSelfHits, reflectedEliminations, drillRounds, drillPassed;
     private int startTick, playingTicks, capacityPenaltyCount;
+    private int lowSpeedNoThreatTicks, maxLowSpeedNoThreatTicks, dormancyPenaltyFrames;
     private int[] pickups = new int[5], uses = new int[5];
     private bool[] hadItem = new bool[5];
     private bool ended, prepared, settled, hasFired, selfDeathByOwnBullet, dodgeSurvived;
@@ -63,6 +64,7 @@ public partial class CurriculumRollouts : Node
         wins = losses = draws = selfHits = muzzleSelfHits = reflectedSelfHits = reflectedEliminations = 0;
         drillRounds = drillPassed = 0;
         capacityPenaltyCount = 0;
+        maxLowSpeedNoThreatTicks = dormancyPenaltyFrames = 0;
         pickups = new int[5];
         uses = new int[5];
         hadItem = new bool[5];
@@ -83,6 +85,7 @@ public partial class CurriculumRollouts : Node
         coach = new Coach(match, self);
         playingTicks = 0;
         startTick = -1;
+        lowSpeedNoThreatTicks = 0;
         prepared = settled = hasFired = selfDeathByOwnBullet = dodgeSurvived = false;
         drillPattern = "";
         self.Driver = new PolicyDriver(new BoardObservation(match, self), Choose);
@@ -267,10 +270,31 @@ public partial class CurriculumRollouts : Node
         }
         int label = job.Mode == "dagger" ? coach.Choose(board, job.Items) : action;
         float reward = 0;
-        if (!IsDodge && job.Mode == "ppo" && action % 2 == 1 && self.InFlight == rules.Capacity - 1 && board[1] < .06f && capacityPenaltyCount < 5)
+        if (!IsDodge && job.Mode == "ppo")
         {
-            reward = -.03f;
-            capacityPenaltyCount++;
+            bool enemyShotNearby = match.Shots.Any(shot =>
+                shot.OwnerTank == enemy && shot.GlobalPosition.DistanceTo(self.GlobalPosition) <= 160f);
+            if (Mathf.Abs(self.Speed) < 15f && !enemyShotNearby)
+            {
+                lowSpeedNoThreatTicks++;
+                maxLowSpeedNoThreatTicks = Math.Max(maxLowSpeedNoThreatTicks, lowSpeedNoThreatTicks);
+            }
+            else
+            {
+                lowSpeedNoThreatTicks = 0;
+            }
+
+            if (lowSpeedNoThreatTicks > 30 && dormancyPenaltyFrames < 60)
+            {
+                reward -= .005f;
+                dormancyPenaltyFrames++;
+            }
+
+            if (action % 2 == 1 && self.InFlight >= rules.Capacity - 2 && board[1] < .06f && capacityPenaltyCount < 6)
+            {
+                reward -= .02f;
+                capacityPenaltyCount++;
+            }
         }
         if (samples != null) trajectory.Add(((float[])board.Clone(), label, reward));
         return job.Mode == "dagger" && random.NextDouble() < .18 ? label : action;
@@ -315,7 +339,7 @@ public partial class CurriculumRollouts : Node
 
             float outcome = IsDodge ? (result < 0 || !dodgeSurvived ? -1f : 1f)
                 : result > 0 ? 1f : result < 0 ? -1f : 0f;
-            if (job.Mode == "ppo" && !IsDodge && result == 0) outcome = -.20f;
+            if (job.Mode == "ppo" && !IsDodge && result == 0) outcome = -.80f;
             if (job.Mode == "ppo" && result < 0 && selfDeathByOwnBullet) outcome -= .10f;
             if (samples != null)
                 for (int i = 0; i < trajectory.Count; i++)
@@ -348,7 +372,9 @@ public partial class CurriculumRollouts : Node
                 hasFired,
                 drillRounds,
                 drillPassed,
-                drillPattern
+                drillPattern,
+                maxLowSpeedNoThreatTicks,
+                dormancyPenaltyFrames
             });
             Callable.From(Next).CallDeferred();
         }
