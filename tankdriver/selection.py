@@ -81,12 +81,13 @@ def selection_metrics(report, starting_dodge, archive_self_harm=None):
         for name in fixed_names
     }
     dodge_passed = report["dodge-mixed"]["drillPassed"]
-    dodge_ok = dodge_rate(report) >= starting_dodge
-    checks = [*fixed_checks.values(), dodge_ok]
 
     archive_present = "archive-classic" in report
     archive_wins = archive_matches = 0
     archive_rate = archive_classic_rate = None
+    dodge_target = max(starting_dodge, .5625) if archive_present else starting_dodge
+    dodge_ok = dodge_rate(report) >= dodge_target
+    checks = [*fixed_checks.values(), dodge_ok]
     if archive_present:
         classic = report["archive-classic"]
         items = report["archive-items"]

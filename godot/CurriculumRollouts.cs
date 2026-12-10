@@ -248,12 +248,14 @@ public partial class CurriculumRollouts : Node
         throw new InvalidOperationException("No reachable escape beside a self-return lane");
     }
 
+    private int CoachChoice(float[] board) => IsDodge ? coach.Choose(board, job.Items) & ~1 : coach.Choose(board, job.Items);
+
     private int Choose(float[] board)
     {
         int action;
         if (learner == null)
         {
-            action = coach.Choose(board, job.Items);
+            action = CoachChoice(board);
         }
         else
         {
@@ -268,7 +270,7 @@ public partial class CurriculumRollouts : Node
                     if ((draw -= weights[i]) <= 0) { action = i; break; }
             }
         }
-        int label = job.Mode == "dagger" ? coach.Choose(board, job.Items) : action;
+        int label = job.Mode == "dagger" ? CoachChoice(board) : action;
         float reward = 0;
         if (!IsDodge && job.Mode == "ppo")
         {
@@ -298,7 +300,7 @@ public partial class CurriculumRollouts : Node
         }
         else if (IsDodge && job.Mode == "ppo" && action % 2 == 1 && capacityPenaltyCount < 6)
         {
-            reward -= .02f;
+            reward -= .10f;
             capacityPenaltyCount++;
         }
         if (samples != null) trajectory.Add(((float[])board.Clone(), label, reward));
@@ -333,6 +335,11 @@ public partial class CurriculumRollouts : Node
                 {
                     drillPassed++;
                     dodgeSurvived = true;
+                    if (job.Mode == "ppo" && trajectory.Count > 0)
+                    {
+                        var last = trajectory[^1];
+                        trajectory[^1] = (last.Board, last.Action, last.Reward + .5f);
+                    }
                 }
                 hasFired |= self.InFlight > 0;
             }

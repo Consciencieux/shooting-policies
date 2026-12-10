@@ -376,9 +376,12 @@ class Driver(nn.Module):
             nn.Linear(192, 128),
             nn.SiLU(),
         )
-        self.actor = nn.Linear(128, 18)
+        self.move_head = nn.Linear(128, 9)
+        self.fire_head = nn.Linear(128, 1)
+        self.motion_forecast = nn.Linear(2, 1, bias=False)
+        self.fire_forecast = nn.Linear(3, 1, bias=False)
         self.critic = nn.Sequential(
-            nn.Linear(128, 64),
+            nn.Linear(128 + 45, 64),
             nn.SiLU(),
             nn.Linear(64, 1),
         )
@@ -398,7 +401,7 @@ class Driver(nn.Module):
         shell_mask = (selected[..., 5:6] > 0.5).to(board.dtype)
         shell_features = (self.shell(selected[..., :5]) * shell_mask).flatten(1)
         forecast = self.forecast(board)
-        return self.body(torch.cat(
+        hidden = self.body(torch.cat(
             (
                 board[:, :40],
                 board[:, 40:70].reshape(batch, 30),
@@ -409,9 +412,28 @@ class Driver(nn.Module):
             ),
             dim=1,
         ))
+        return torch.cat((hidden, forecast), dim=1)
 
     def logits(self, features):
-        return self.actor(features)
+        hidden = features[:, :128]
+        forecast = features[:, 128:]
+        hit_time = forecast[:, :18].reshape(-1, 9, 2)
+        clearance = forecast[:, 18:36].reshape(-1, 9, 2)
+        aim = forecast[:, 36:45]
+
+        motion_terms = torch.stack((hit_time[..., 0], clearance[..., 0]), dim=-1)
+        move_logits = self.move_head(hidden) + self.motion_forecast(motion_terms).squeeze(-1)
+
+        fire_terms = torch.stack(
+            (
+                aim,
+                hit_time[..., 0] - hit_time[..., 1],
+                clearance[..., 0] - clearance[..., 1],
+            ),
+            dim=-1,
+        )
+        fire_delta = self.fire_head(hidden) + self.fire_forecast(fire_terms).squeeze(-1)
+        return torch.stack((move_logits, move_logits + fire_delta), dim=-1).reshape(-1, ACTIONS)
 
     def value(self, features):
         return self.critic(features)
