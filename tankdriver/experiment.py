@@ -22,8 +22,8 @@ class Budget:
 
 
 PRESETS = {
-    "quick": Budget(4, 16),
-    "standard": Budget(8, 32),
+    "quick": Budget(6, 32),
+    "standard": Budget(12, 48),
     "scratch": Budget(16, 64),
 }
 
@@ -42,20 +42,21 @@ def default_workers():
 class PPOSettings:
     batch_size: int = 256
     epochs: int = 3
-    discount: float = .995
-    gae_lambda: float = .95
-    clip: float = .2
-    value_weight: float = .5
-    entropy_weight: float = .004
-    max_gradient: float = .5
+    discount: float = 0.995
+    gae_lambda: float = 0.95
+    clip: float = 0.2
+    value_weight: float = 0.5
+    entropy_start: float = 0.01
+    entropy_end: float = 0.002
+    max_gradient: float = 0.5
 
 
 PPO = PPOSettings()
 
 
 def add_budget(parser, presets=tuple(PRESETS), *, default=None):
-    parser.add_argument("--preset", choices=presets, default=default)
-    parser.add_argument("--matches", type=int, help="Override the number of matches per rollout group")
+    parser.add_argument("--preset", choices=presets, default=default, help="训练预算档位")
+    parser.add_argument("--matches", type=int, help="覆盖每轮采样对局数（必须为偶数）")
 
 
 def set_budget(args, *round_fields):
@@ -136,7 +137,7 @@ def record_run(args, entrypoint, *, inputs=None, settings=None):
 
 
 def record_ppo(folder, metrics, matches):
-    write_json(folder / "ppo.json", {**metrics, "matches_per_group": matches})
+    write_json(folder / "ppo.json", {**metrics, "matches": matches})
 
 
 def release_budget_met(metadata):
@@ -149,7 +150,7 @@ def release_budget_met(metadata):
     return (
         arguments.get("matches") == budget.matches
         and progress.get("ppo_rounds") == budget.rounds
-        and progress.get("matches_per_group") == [budget.matches]
+        and progress.get("matches_per_round") == [budget.matches]
         and progress.get("sampled_decisions", 0) > 0
         and progress.get("optimizer_updates", 0) > 0
         and (not arguments.get("resume") or "initial_run" in metadata)
@@ -157,14 +158,14 @@ def release_budget_met(metadata):
     )
 
 
-def save_selected(run, model, weights, architecture, ppo_folders: Iterable[Path], *, training_baseline=None):
+def save_selected(run, model, weights, architecture, ppo_folders: Iterable[Path]):
     folder = run / "candidate"
     metadata = json.loads((run / "metadata.json").read_text(encoding="utf-8"))
-    logs = [folder / "ppo.json" for folder in ppo_folders]
+    logs = [item / "ppo.json" for item in ppo_folders]
     rounds = [json.loads(path.read_text(encoding="utf-8")) for path in logs if path.is_file()]
     metadata["progress"] = {
         "ppo_rounds": len(rounds),
-        "matches_per_group": sorted({row.get("matches_per_group", 0) for row in rounds}),
+        "matches_per_round": sorted({row.get("matches", 0) for row in rounds}),
         "sampled_decisions": sum(row["sampled_decisions"] for row in rounds),
         "optimizer_updates": sum(row["optimizer_updates"] for row in rounds),
     }
@@ -180,8 +181,6 @@ def save_selected(run, model, weights, architecture, ppo_folders: Iterable[Path]
             "selected": str(model.relative_to(run)),
             "artifacts": artifacts,
         })
-        if training_baseline is not None:
-            metadata["training_baseline"] = training_baseline
         write_json(staged / "metadata.json", metadata)
         folder.mkdir(exist_ok=True)
         for name in (*artifacts, "metadata.json"):

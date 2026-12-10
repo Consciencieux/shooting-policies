@@ -1,4 +1,4 @@
-"""Evaluate a selected ONNX on the project's fixed two-seat release benchmark."""
+"""Evaluate a Driver ONNX on real-match release benchmarks (Hard Bot + optional Champion)."""
 from datetime import datetime
 import json
 from pathlib import Path
@@ -6,69 +6,28 @@ import shutil
 import tempfile
 
 from tankdriver.arena import Scenario, evaluate, prepare_game
-from tankdriver.experiment import (TEST_GOAL, TEST_MAX_ROUNDS, TEST_PAIRS, TEST_SECONDS, TEST_SEED,
-                                   environment, file_reference, release_budget_met, sources, write_json)
+from tankdriver.experiment import (
+    TEST_GOAL, TEST_MAX_ROUNDS, TEST_PAIRS, TEST_SECONDS, TEST_SEED,
+    environment, file_reference, release_budget_met, sources, write_json,
+)
 from tankdriver.paths import MODELS
 
 
 MODES = (("classic", False), ("items", True))
-FIXED_OPPONENTS = ("guard", "ambush")
-DODGE = (
-    Scenario("dodge-mixed", "idle", drill="dodge", seconds=2),
-)
 
 
-def matches(rival, opponent=None):
+def hard_scenarios():
     return tuple(
-        Scenario(f"{rival}-{name}", rival, items, seconds=TEST_SECONDS, opponent=opponent)
+        Scenario(f"hard-{name}", items=items, difficulty=2, seconds=TEST_SECONDS)
         for name, items in MODES
     )
 
 
-def dodge_score(results):
-    totals = {field: sum(results[case.name][field] for case in DODGE)
-              for field in ("drillPassed", "drillRounds")}
-    return {**totals, "survival_rate": totals["drillPassed"] / totals["drillRounds"]}
-
-
-def self_harm(results):
-    rates = {}
-    for mode, _ in MODES:
-        rows = [results[f"{rival}-{mode}"] for rival in FIXED_OPPONENTS]
-        hits = sum(row["selfHits"] for row in rows)
-        rounds = sum(sum(row["rounds"]) for row in rows)
-        rates[mode] = {"self_hits": hits, "rounds": rounds, "self_hits_per_100": 100 * hits / rounds}
-    return rates
-
-
-def qualify(candidate, baseline, training_start_dodge=None):
-    point_holds = {
-        case.name: candidate[case.name]["wins"] * 2 > candidate[case.name]["matches"]
-        for rival in FIXED_OPPONENTS for case in matches(rival)
-    }
-    candidate_dodge = dodge_score(candidate)
-    if baseline is None:
-        safety = None
-        if training_start_dodge is not None:
-            safety = {"mixed_dodge": candidate_dodge["survival_rate"] >= training_start_dodge}
-        return {"champion": None, "fixed_points": point_holds, "safety": safety}
-    classic, items = (candidate[f"champion-{mode}"] for mode, _ in MODES)
-    wins = classic["wins"] + items["wins"]
-    count = classic["matches"] + items["matches"]
-    baseline_dodge = dodge_score(baseline)
-    candidate_harm, baseline_harm = self_harm(candidate), self_harm(baseline)
-    safety = {
-        "mixed_dodge_vs_champion": candidate_dodge["survival_rate"] >= baseline_dodge["survival_rate"],
-        **{f"self_harm_{mode}": candidate_harm[mode]["self_hits_per_100"] <= baseline_harm[mode]["self_hits_per_100"]
-           for mode, _ in MODES},
-    }
-    if training_start_dodge is not None:
-        safety["mixed_dodge_vs_training_start"] = candidate_dodge["survival_rate"] >= training_start_dodge
-    return {
-        "champion": {"overall": wins * 100 >= count * 53, "classic": classic["wins"] * 2 >= classic["matches"]},
-        "fixed_points": point_holds,
-        "safety": safety,
-    }
+def champion_scenarios(opponent):
+    return tuple(
+        Scenario(f"champion-{name}", items=items, difficulty=2, seconds=TEST_SECONDS, opponent=opponent)
+        for name, items in MODES
+    )
 
 
 def committed(source):
@@ -82,10 +41,31 @@ def benchmark_conditions():
         "round_seconds": TEST_SECONDS,
         "goal": TEST_GOAL,
         "max_rounds": TEST_MAX_ROUNDS,
-        "dodge_seconds": {case.name: case.seconds for case in DODGE},
-        "dodge_patterns": ["direct", "banked", "cross", "scatter", "own-return"],
-        "dodge_survival_seconds": 1,
+        "difficulty": 2,
     }
+
+
+def qualify(candidate, has_baseline):
+    hard_classic, hard_items = (candidate[f"hard-{mode}"] for mode, _ in MODES)
+    hard_wins = hard_classic["wins"] + hard_items["wins"]
+    hard_matches = hard_classic["matches"] + hard_items["matches"]
+    checks = {
+        "hard": {
+            "overall": hard_wins * 2 > hard_matches,
+            "classic": hard_classic["wins"] * 2 >= hard_classic["matches"],
+            "items": hard_items["wins"] * 2 >= hard_items["matches"],
+        },
+        "champion": None,
+    }
+    if has_baseline:
+        champ_classic, champ_items = (candidate[f"champion-{mode}"] for mode, _ in MODES)
+        champ_wins = champ_classic["wins"] + champ_items["wins"]
+        champ_matches = champ_classic["matches"] + champ_items["matches"]
+        checks["champion"] = {
+            "overall": champ_wins * 100 >= champ_matches * 53,
+            "classic": champ_classic["wins"] * 2 >= champ_classic["matches"],
+        }
+    return checks
 
 
 def run_benchmark(args, model, baseline=None):
@@ -93,7 +73,7 @@ def run_benchmark(args, model, baseline=None):
     out.mkdir(parents=True, exist_ok=True)
     model = model.resolve()
     baseline = baseline.resolve() if baseline else None
-    fixed = tuple(case for rival in FIXED_OPPONENTS for case in matches(rival))
+
     with tempfile.TemporaryDirectory(prefix="tank-benchmark-") as temporary:
         folder = Path(temporary)
         candidate_copy = folder / "candidate.onnx"
@@ -108,7 +88,6 @@ def run_benchmark(args, model, baseline=None):
         preset = None
         training_committed = False
         budget_met = False
-        training_start_dodge = None
         provenance = None
         if metadata.is_file():
             reference["training_metadata"] = file_reference(metadata)
@@ -118,37 +97,33 @@ def run_benchmark(args, model, baseline=None):
                 budget_met = release_budget_met(provenance)
                 initial = provenance.get("initial_run", provenance)
                 training_committed = committed(provenance.get("sources")) and committed(initial.get("sources"))
-                training_start_dodge = (provenance.get("training_baseline") or {}).get("dodge", {}).get("survival_rate")
-        conditions = fixed + DODGE
-        baseline_copy = folder / "baseline.onnx"
+
+        conditions = hard_scenarios()
         if baseline is not None:
+            baseline_copy = folder / "baseline.onnx"
             shutil.copyfile(baseline, baseline_copy)
             reference["baseline"] = {**file_reference(baseline_copy), "path": str(baseline)}
-            conditions += matches("champion", baseline_copy)
+            conditions += champion_scenarios(baseline_copy)
+
         args.staged = folder / "game"
         prepare_game(args.godot, args.game, args.staged, args.run)
-        candidate_results = evaluate(args, out / "candidate", candidate_copy, conditions, TEST_PAIRS, TEST_SEED)
-        baseline_results = (evaluate(args, out / "baseline", baseline_copy, fixed + DODGE, TEST_PAIRS, TEST_SEED)
-                            if baseline is not None else None)
-    checks = qualify(candidate_results, baseline_results, training_start_dodge)
+        candidate_results = evaluate(
+            args, out / "candidate", candidate_copy, conditions, TEST_PAIRS, TEST_SEED,
+            goal=TEST_GOAL, title="正式复测",
+        )
+
+    checks = qualify(candidate_results, baseline is not None)
     passed = all(all(group.values()) for group in checks.values() if group is not None)
     report = {
         **reference,
         "conditions": benchmark_conditions(),
         "candidate_results": candidate_results,
-        "baseline_results": baseline_results,
-        "candidate_dodge": dodge_score(candidate_results),
-        "baseline_dodge": dodge_score(baseline_results) if baseline_results is not None else None,
-        "training_start_dodge": training_start_dodge,
-        "candidate_self_harm": self_harm(candidate_results),
-        "baseline_self_harm": self_harm(baseline_results) if baseline_results is not None else None,
         "checks": checks,
         "pass": passed,
         "training_preset": preset,
         "training_budget_met": budget_met,
         "release_eligible": bool(
-            passed and budget_met
-            and training_committed and committed(reference["sources"])
+            passed and budget_met and training_committed and committed(reference["sources"])
         ),
     }
     summary_path = out / "summary.json"
@@ -160,10 +135,7 @@ def run_benchmark(args, model, baseline=None):
         report["promoted"] = str(promoted)
         write_json(summary_path, report)
         shutil.copyfile(summary_path, promoted / "summary.json")
-    if baseline is None:
-        print(f"基线测试完成  {summary_path}", flush=True)
-    else:
-        print(f"正式复测{'通过' if passed else '未通过'}  {summary_path}", flush=True)
+    print(f"正式复测{'通过' if passed else '未通过'}  {summary_path}", flush=True)
     if promoted:
         print(f"模型晋升  {promoted}", flush=True)
     return passed

@@ -4,32 +4,35 @@
 
 所有训练任务共用 `tankdriver/experiment.py` 中的三档预算：
 
-| 档位 | PPO 轮数 | 每组场数 | 用途 |
+| 档位 | PPO 轮数 | 每轮场数 | 用途 |
 | --- | ---: | ---: | --- |
-| `quick` | 4 | 16 场 | 冒烟检查采样、更新与导出链路（不可用于发版） |
-| `standard` | 8 | 32 场 | 同架构强权重接力训练（日常发版默认） |
-| `scratch` | 16 | 64 场 | 从随机权重开始，重新采集示范并进入 PPO |
+| `quick` | 6 | 32 场 | 冒烟检查采样、更新与导出链路（不可用于发版） |
+| `standard` | 12 | 48 场 | 同架构权重接力训练（需配合 `--init`） |
+| `scratch` | 16 | 64 场 | 从随机权重开始全量重训 |
 
 ## 常用运行方式
 
-```sh
-# 1. 打开交互式选择面板（不带训练参数时触发）
-./train.sh
+```powershell
+# 1. 打开交互式选择面板（不带任务参数时自动触发）
+uv run --locked python -m tankdriver.tasks.train --choose
 
-# 2. 从零重训（scratch）
-./train.sh --preset scratch --run runs/first-clean
+# 2. 5 分钟冒烟验证（quick）
+uv run --locked python -m tankdriver.tasks.train --preset quick --run runs/smoke-v03
 
-# 3. 同架构接力训练（standard）
-./train.sh --preset standard --init baselines/v0.1/driver.pt --run runs/relay
+# 3. 从零重训（scratch，可指定 --archive 对标上一代）
+uv run --locked python -m tankdriver.tasks.train --preset scratch --archive models/v0.2.0/driver.onnx --run runs/v0.3.0
 
-# 4. 断点恢复（沿用原目录 metadata.json 中的种子与环境）
-./train.sh --resume runs/relay/iter-003/resume.pt
+# 4. 同架构接力训练（standard）
+uv run --locked python -m tankdriver.tasks.train --preset standard --init models/v0.2.0/driver.pt --archive models/v0.2.0/driver.onnx --run runs/v0.3.1
+
+# 5. 断点恢复
+uv run --locked python -m tankdriver.tasks.train --resume runs/v0.3.0/candidate/work/iter-004/resume.pt
 ```
 
-- 接力训练默认会把 `--init` 同目录的 `driver.onnx` 纳入对手池并与历史快照轮换，也可通过 `--archive` 显式指定固定对手。
-- 快速对阵游戏电脑（结果写入 `diagnostic/`）：可通过 `--eval-only`、`--players`、`--pairs` 调整。
+- 默认并发 `--workers` 会按本机 CPU 核心数自动探测（上限 `8`），也可显式传入 `--workers` 覆盖。
+- 快速对阵困难人机诊断（结果写入 `diagnostic/`）：可通过 `--eval-only <driver.onnx>` 与 `--pairs` 调整。
 
 ## 过程与溯源记录
 
-- 训练启动时会在运行目录生成 `metadata.json`，记录训练仓库与游戏仓库的 Git 提交与工作区状态、Python/PyTorch/Godot/.NET 版本、实际参数与外部权重 SHA-256。
-- 每轮 PPO 在对应目录写入 `ppo.json`（记录实际采样步数与优化器更新次数），最终选中的模型保存在 `runs/<运行目录>/candidate/`（包含 `driver.onnx`、`driver.pt` 与更新后的 `metadata.json`）。
+- 训练启动时在运行目录写入 `metadata.json`，记录训练与游戏仓库 Git 提交状态、环境版本及输入指纹。
+- 每轮 PPO 在 `candidate/work/iter-xxx/ppo.json` 记录采样步数、更新次数与耗时；最终选出的候选模型保存在 `runs/<run>/candidate/`。

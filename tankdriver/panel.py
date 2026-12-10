@@ -11,7 +11,7 @@ from tankdriver.progress import enable_vt, text_width
 
 
 TEST_OPTIONS = {
-    "players": ("2", "3", "4"),
+    "players": ("2",),
     "pairs": ("16", "32", "48", "64"),
 }
 WORKER_OPTIONS = ("2", "4", "6", "8")
@@ -483,7 +483,7 @@ def ask_resume(run, pending, iterations):
 
 
 def choose(args, *, ask=ask_resume, panel=run_panel, settings=True):
-    if args.resume or args.eval_only or args.benchmark or args.init or args.demo:
+    if args.resume or args.eval_only or args.benchmark or args.init:
         return args
     has_model = model_ready(args.run)
     metadata = Path(args.run) / "metadata.json"

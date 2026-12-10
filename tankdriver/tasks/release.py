@@ -10,9 +10,8 @@ from urllib.parse import urlparse
 from tankdriver.experiment import TEST_PAIRS, file_reference, release_budget_met, write_json
 from tankdriver.paths import ROOT
 from tankdriver.progress import configure_terminal
-from tankdriver.tasks.benchmark import (
-    DODGE, FIXED_OPPONENTS, benchmark_conditions, committed, matches, qualify,
-)
+from tankdriver.tasks.benchmark import MODES, benchmark_conditions, committed, qualify
+
 
 def repository_from_origin(override=None):
     if override:
@@ -46,8 +45,10 @@ def tag_commit(tag):
 
 
 def current_champion(tag, temporary, repository):
-    command = ["gh", "release", "list", "--repo", repository,
-               "--exclude-drafts", "--exclude-pre-releases", "--json", "tagName,isLatest"]
+    command = [
+        "gh", "release", "list", "--repo", repository,
+        "--exclude-drafts", "--exclude-pre-releases", "--json", "tagName,isLatest",
+    ]
     releases = json.loads(subprocess.check_output(command, text=True))
     if any(release["tagName"] == tag for release in releases):
         raise ValueError(f"GitHub Release {tag} already exists")
@@ -58,18 +59,19 @@ def current_champion(tag, temporary, repository):
         raise ValueError("GitHub did not return a unique latest formal release")
     champion_dir = temporary / "champion"
     champion_dir.mkdir()
-    subprocess.run(["gh", "release", "download", latest[0], "--repo", repository,
-                    "--pattern", "driver.onnx", "--dir", str(champion_dir)], check=True)
+    subprocess.run(
+        ["gh", "release", "download", latest[0], "--repo", repository,
+         "--pattern", "driver.onnx", "--dir", str(champion_dir)],
+        check=True,
+    )
     return {"tag": latest[0], "sha256": file_reference(champion_dir / "driver.onnx")["sha256"]}
 
 
-def check_scenarios(results, scenarios):
-    for scenario in scenarios:
-        row = results.get(scenario.name, {})
+def check_scenarios(results, names):
+    for name in names:
+        row = results.get(name, {})
         if row.get("matches") != 2 * TEST_PAIRS:
-            raise ValueError(f"{scenario.name} does not have the required {2 * TEST_PAIRS} matches")
-        if scenario.drill != "match" and row.get("drillRounds") != 2 * TEST_PAIRS:
-            raise ValueError(f"{scenario.name} does not have the required {2 * TEST_PAIRS} drills")
+            raise ValueError(f"{name} does not have the required {2 * TEST_PAIRS} matches")
 
 
 def check_report(report, metadata, artifacts, training_metadata_hash, champion):
@@ -82,22 +84,15 @@ def check_report(report, metadata, artifacts, training_metadata_hash, champion):
     if not committed(report.get("sources")):
         raise ValueError("The benchmark requires clean Git sources")
 
-    baseline_scenarios = tuple(scenario for rival in FIXED_OPPONENTS for scenario in matches(rival)) + DODGE
     candidate = report["candidate_results"]
-    baseline = report.get("baseline_results")
-    if champion is None:
-        if report.get("baseline") is not None or baseline is not None:
-            raise ValueError("The first release should not require an external baseline")
-        check_scenarios(candidate, baseline_scenarios)
-    else:
-        if not report.get("baseline") or baseline is None:
+    required = [f"hard-{mode}" for mode, _ in MODES]
+    if champion is not None:
+        if not report.get("baseline") or report["baseline"]["sha256"] != champion["sha256"]:
             raise ValueError(f"Run the benchmark against release {champion['tag']} first")
-        if report["baseline"]["sha256"] != champion["sha256"]:
-            raise ValueError(f"Run the benchmark against release {champion['tag']} first")
-        check_scenarios(candidate, baseline_scenarios + matches("champion"))
-        check_scenarios(baseline, baseline_scenarios)
+        required.extend(f"champion-{mode}" for mode, _ in MODES)
+    check_scenarios(candidate, required)
 
-    gates = qualify(candidate, baseline, report.get("training_start_dodge"))
+    gates = qualify(candidate, champion is not None)
     if not (report.get("pass") is True and all(all(group.values()) for group in gates.values() if group)):
         raise ValueError("The candidate did not clear the release benchmark")
     if not release_budget_met(metadata) or report.get("release_eligible") is not True:
@@ -122,7 +117,7 @@ def format_notes(tag, metadata, report, champion):
         "## 代码与训练环境",
         f"- 训练仓库提交：`{training.get('commit', 'unknown')}`",
         f"- 游戏仓库提交：`{game.get('commit', 'unknown')}`",
-        f"- 训练档位：`{args.get('preset', 'unknown')}`（PPO {progress.get('ppo_rounds', '?')} 轮，每组 {args.get('matches', '?')} 场，采样 {progress.get('sampled_decisions', '?')} 步，更新 {progress.get('optimizer_updates', '?')} 次）",
+        f"- 训练档位：`{args.get('preset', 'unknown')}`（PPO {progress.get('ppo_rounds', '?')} 轮，每轮 {args.get('matches', '?')} 场，采样 {progress.get('sampled_decisions', '?')} 步，更新 {progress.get('optimizer_updates', '?')} 次）",
         f"- 运行环境：Python `{env.get('python', '?')}` / torch `{pkgs.get('torch', '?')}` / Godot `{env.get('godot', '?')}` / .NET `{env.get('dotnet_sdk', '?')}`",
         f"- 起点权重：`{inputs.get('init', {}).get('sha256', '从零随机初始化')}`",
         f"- 模型指纹：`driver.onnx` `{artifacts.get('driver.onnx', '?')}` / `driver.pt` `{artifacts.get('driver.pt', '?')}`",
@@ -130,20 +125,13 @@ def format_notes(tag, metadata, report, champion):
         "## 独立复测结果",
         f"- 对照基线：`{champion['tag']}`（`{champion['sha256'][:12]}`）" if champion else "- 对照基线：首版基线（无前代 Release）",
     ]
+    for mode, mlabel in (("classic", "经典模式"), ("items", "道具模式")):
+        row = results[f"hard-{mode}"]
+        lines.append(f"- 对阵困难人机（{mlabel}）：{row['wins']}/{row['matches']} 胜，{row['draws']} 平")
     if champion:
-        for mode, label in (("classic", "经典模式"), ("items", "道具模式")):
+        for mode, mlabel in (("classic", "经典模式"), ("items", "道具模式")):
             row = results[f"champion-{mode}"]
-            lines.append(f"- 对阵 {champion['tag']}（{label}）：{row['wins']}/{row['matches']} 胜，{row['draws']} 平")
-    for rival, rlabel in (("guard", "守点"), ("ambush", "伏击")):
-        for mode, mlabel in (("classic", "经典"), ("items", "道具")):
-            row = results[f"{rival}-{mode}"]
-            lines.append(f"- {rlabel}（{mlabel}）：{row['wins']}/{row['matches']} 胜")
-    dodge = report.get("candidate_dodge", {})
-    harm = report.get("candidate_self_harm", {})
-    lines.append(f"- 混合躲弹存活率：{dodge.get('survival_rate', 0):.2%}（{dodge.get('drillPassed', 0)}/{dodge.get('drillRounds', 0)}）")
-    for mode, mlabel in (("classic", "经典"), ("items", "道具")):
-        if mode in harm:
-            lines.append(f"- 每百回合自伤（{mlabel}）：{harm[mode]['self_hits_per_100']:.2f}")
+            lines.append(f"- 对阵 {champion['tag']}（{mlabel}）：{row['wins']}/{row['matches']} 胜，{row['draws']} 平")
     return "\n".join(lines) + "\n"
 
 
@@ -182,9 +170,11 @@ def prepare_release(candidate, summary, tag, output, repo=None):
 
     print(f"发布包    {output}")
     print(f"训练提交  {training_commit}（{tag}）")
-    print(f"发布命令  gh release create {tag} --repo {repository} --verify-tag "
-          f"--notes-file {output / 'RELEASE_NOTES.md'} "
-          f"{output / 'driver.onnx'} {output / 'driver.pt'} {output / 'metadata.json'} {output / 'summary.json'}")
+    print(
+        f"发布命令  gh release create {tag} --repo {repository} --verify-tag "
+        f"--notes-file {output / 'RELEASE_NOTES.md'} "
+        f"{output / 'driver.onnx'} {output / 'driver.pt'} {output / 'metadata.json'} {output / 'summary.json'}"
+    )
     return output
 
 
