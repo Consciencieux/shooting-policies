@@ -111,7 +111,7 @@ def rollout(args, dest, scenario, mode, seed, count, model=None, goal=1, pairs=F
                         progress_path=progress_path, on_progress=on_progress, append=attempt > 0)
             return completed_rollout(output, samples, mode, job)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-            if getattr(error, "returncode", None) == -signal.SIGABRT or isinstance(error, subprocess.TimeoutExpired):
+            if getattr(error, "returncode", None) in (-signal.SIGABRT, 3221225501, -1073741819) or isinstance(error, subprocess.TimeoutExpired):
                 try:
                     return completed_rollout(output, samples, mode, job)
                 except (OSError, ValueError):
