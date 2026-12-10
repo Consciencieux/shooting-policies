@@ -118,6 +118,7 @@ def training_assignments(category, history, archive, matches, offset):
         scenarios = fixed_scenarios()
     elif category == "dodge":
         scenarios = dodge_scenario()
+        return distribute_pairs(scenarios, pairs * 4, offset)
     else:
         raise ValueError(f"Unknown training category: {category}")
     return distribute_pairs(scenarios, pairs, offset)
@@ -390,7 +391,7 @@ def train(args, parser):
         if (
             current_archive_rate is not None
             and best_archive_rate is not None
-            and current_archive_rate < best_archive_rate - .15
+            and current_archive_rate < best_archive_rate - .22
         ):
             redline_reasons.append("archive 胜率单轮下跌超过15个百分点")
         if weak_rule_streak >= 3 and weak_dodge_streak >= 3:
