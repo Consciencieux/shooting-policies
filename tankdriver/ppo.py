@@ -85,27 +85,31 @@ def warmup_critic(model, datasets, epochs=3):
             flush=True,
         )
 
-def prepare_advantages(model, data):
+def prepare_advantages(model, data, use_critic=True):
     x, action, reward, end = data
     if not len(x):
         raise RuntimeError("PPO category contains no decision frames")
     with torch.no_grad():
         features = torch.cat([model.features(part) for part in x.split(512)])
-        value = model.value(features).squeeze(-1)
         old = model.logits(features).log_softmax(-1).gather(1, action.long()[:, None]).ravel()
-        advantages = np.zeros(len(x), np.float32)
-        values = value.numpy()
-        terminal = end.numpy()
-        rewards = reward.numpy()
-        accumulator = next_value = 0.
-        for index in reversed(range(len(x))):
-            live = 1 - terminal[index]
-            delta = rewards[index] + PPO.discount * next_value * live - values[index]
-            accumulator = delta + PPO.discount * PPO.gae_lambda * accumulator * live
-            advantages[index] = accumulator
-            next_value = values[index]
-        advantage = torch.from_numpy(advantages)
-        returns = advantage + value
+        if use_critic:
+            value = model.value(features).squeeze(-1)
+            advantages = np.zeros(len(x), np.float32)
+            values = value.numpy()
+            terminal = end.numpy()
+            rewards = reward.numpy()
+            accumulator = next_value = 0.
+            for index in reversed(range(len(x))):
+                live = 1 - terminal[index]
+                delta = rewards[index] + PPO.discount * next_value * live - values[index]
+                accumulator = delta + PPO.discount * PPO.gae_lambda * accumulator * live
+                advantages[index] = accumulator
+                next_value = values[index]
+            advantage = torch.from_numpy(advantages)
+            returns = advantage + value
+        else:
+            returns = discounted_returns(reward, end)
+            advantage = returns
     return {"x": x, "action": action.long(), "old": old, "advantage": advantage, "returns": returns}
 
 def quota_counts(batch):
@@ -119,7 +123,7 @@ def quota_counts(batch):
 def ppo(model, optimizer, datasets, board=None, entropy_weight=PPO.entropy_weight):
     started = monotonic()
     names = list(SAMPLING_QUOTAS)
-    groups = [prepare_advantages(model, datasets[name]) for name in names]
+    groups = [prepare_advantages(model, datasets[name], use_critic=(name != "dodge")) for name in names]
     total_frames = sum(len(group["x"]) for group in groups)
     for group in groups:
         advantage = group["advantage"]

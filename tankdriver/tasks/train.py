@@ -170,7 +170,7 @@ def cold_start_assignments(matches):
     assignments = []
     assignments.extend(distribute_pairs(offensive_scenarios(), pairs))
     assignments.extend(distribute_pairs(fixed_scenarios(), pairs))
-    assignments.extend(distribute_pairs(dodge_scenario(), pairs))
+    assignments.extend(distribute_pairs(dodge_scenario(), pairs * 4))
     return assignments
 
 
