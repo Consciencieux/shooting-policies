@@ -296,6 +296,11 @@ public partial class CurriculumRollouts : Node
                 capacityPenaltyCount++;
             }
         }
+        else if (IsDodge && job.Mode == "ppo" && action % 2 == 1 && capacityPenaltyCount < 6)
+        {
+            reward -= .02f;
+            capacityPenaltyCount++;
+        }
         if (samples != null) trajectory.Add(((float[])board.Clone(), label, reward));
         return job.Mode == "dagger" && random.NextDouble() < .18 ? label : action;
     }

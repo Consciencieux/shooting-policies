@@ -14,10 +14,10 @@ LEARNING_RATE = .00018
 IMITATION_EPOCHS = (16, 12)
 
 SAMPLING_QUOTAS = {
-    "history": .35,
+    "history": .30,
     "offensive": .20,
     "fixed": .20,
-    "dodge": .25,
+    "dodge": .30,
 }
 
 def batches(count, size=256):
