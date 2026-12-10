@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 from hashlib import file_digest
 from importlib.metadata import version
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -31,7 +32,10 @@ TEST_PAIRS = 32
 TEST_SECONDS = 90
 TEST_GOAL = 5
 TEST_MAX_ROUNDS = 40
-DEFAULT_WORKERS = 2
+
+
+def default_workers():
+    return min(8, max(2, (os.cpu_count() or 4) // 2))
 
 
 @dataclass(frozen=True)
@@ -111,7 +115,7 @@ def record_run(args, entrypoint, *, inputs=None, settings=None):
         "sources": sources(args.game),
         "environment": environment(args),
         "contract": CONTRACT,
-        "arguments": {key: value for key, value in vars(args).items() if key not in {"board", "staged"}},
+        "arguments": {key: value for key, value in vars(args).items() if key not in {"board", "staged", "quiet"}},
         "inputs": inputs or {},
         "ppo": asdict(PPO),
         "settings": settings or {},

@@ -4,6 +4,7 @@ Godot writes ``Output.progress`` after each match. This module polls that file
 and draws the surrounding stages: game preparation, the four rollout groups,
 imitation, the policy update, and evaluation.
 """
+import os
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,41 @@ from pathlib import Path
 
 
 DIFFICULTY = ("简单", "普通", "困难")
+
+
+def enable_vt():
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        handle = ctypes.windll.kernel32.GetStdHandle(-11)
+        mode = ctypes.c_uint()
+        if ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            ctypes.windll.kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except Exception:
+        pass
+
+
+def configure_terminal():
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    enable_vt()
+
+
+def format_duration(seconds):
+    total = max(0, int(seconds))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
 
 
 def rollout_detail(mode, index, *, against_history):
@@ -89,9 +125,12 @@ class Tally:
 
 
 class Progress:
-    def __init__(self, stream=None, *, tty=None, interval=0.4, width=None):
+    def __init__(self, stream=None, *, tty=None, interval=0.4, width=None, quiet=False):
         self.stream = stream or sys.stdout
-        self.tty = self.stream.isatty() if tty is None else tty
+        self.quiet = bool(quiet)
+        is_tty = self.stream.isatty() if tty is None else bool(tty)
+        self.tty = is_tty and not self.quiet
+        self.color = self.tty and not os.environ.get("NO_COLOR")
         self.interval = interval
         self.width = width
         self._lock = threading.Lock()
@@ -99,19 +138,22 @@ class Progress:
         self._order = []
         self._title = ""
         self._drawn = 0
-        self._shown = {}
-        self._next = {}
+        self._milestone = {}
         self._announced = False
         self._frame_next = 0.0
+        self._stage_started = 0.0
+        if self.tty:
+            enable_vt()
 
     def open(self, title, rows):
         with self._lock:
             self._close()
             self._title = title
             self._announced = False
-            self._shown = {}
+            self._milestone = {}
             self._order = []
             self._rows = {}
+            self._stage_started = time.monotonic()
             for key, label, detail, total in rows:
                 self._order.append(key)
                 self._rows[key] = {"label": label, "detail": detail, "current": 0, "total": total}
@@ -164,6 +206,8 @@ class Progress:
         self._title = ""
 
     def _paint(self, force=False):
+        if self.quiet:
+            return
         now = time.monotonic()
         if self.tty:
             if not force and now < self._frame_next:
@@ -172,31 +216,46 @@ class Progress:
             if self._drawn:
                 self.stream.write(f"\033[{self._drawn}F")
             self.stream.write("\033[J")
-            text = self._render()
+            text = self._render(now)
             self.stream.write(text)
             self.stream.flush()
             self._drawn = text.count("\n")
             return
-        if force and self._title and not self._announced:
+        if self._title and not self._announced:
             self.stream.write(f"  {self._title}\n")
             self._announced = True
         for key in self._order:
             row = self._rows[key]
-            token = (row["current"], row["detail"])
-            if token == self._shown.get(key):
+            total = row["total"]
+            current = row["current"]
+            done = total > 0 and current >= total
+            if total > 0:
+                quarter = 4 if done else (current * 4) // total
+                if quarter <= 0 and not done:
+                    continue
+            else:
+                quarter = current
+            if quarter <= self._milestone.get(key, 0):
                 continue
-            done = row["total"] and row["current"] >= row["total"]
-            if not force and row["current"] not in (0, row["total"]) and not done and now < self._next.get(key, 0):
-                continue
-            self._shown[key] = token
-            self._next[key] = now + self.interval
-            self.stream.write(f"  {self._title}  {row['current']}/{row['total']}  {row['label']}  {row['detail']}\n")
+            self._milestone[key] = quarter
+            self.stream.write(f"  {self._title}  {current}/{total}  {row['label']}  {row['detail']}\n")
         self.stream.flush()
 
-    def _render(self):
+    def _render(self, now):
         size = shutil.get_terminal_size((80, 24))
         width = max(1, (self.width or size.columns) - 1)
-        lines = [fit_width(f"  {self._title}", width)]
+        total_done = sum(row["current"] for row in self._rows.values())
+        total_all = sum(row["total"] for row in self._rows.values())
+        elapsed = format_duration(now - self._stage_started)
+        if total_all > 0:
+            pct = f"{100 * total_done // total_all}%"
+            header = f"  {self._title}  {total_done}/{total_all} ({pct})  已用 {elapsed}"
+        else:
+            header = f"  {self._title}  已用 {elapsed}"
+        header_line = fit_width(header, width)
+        if self.color:
+            header_line = f"\033[1m{header_line}\033[0m"
+        lines = [header_line]
         keys = sorted(self._order, key=lambda key: (
             self._rows[key]["current"] >= self._rows[key]["total"],
             self._rows[key]["current"] == 0,
@@ -215,7 +274,7 @@ def _read_progress(path, seen, on_progress):
     if path is None or on_progress is None or not path.is_file():
         return seen
     try:
-        parsed = parse_progress(path.read_text(errors="replace"))
+        parsed = parse_progress(path.read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return seen
     if parsed and parsed[0] != seen:
@@ -233,9 +292,10 @@ def run_process(command, log_path, timeout, *, cwd=None, progress_path=None, on_
         progress_path.unlink(missing_ok=True)
         Path(str(progress_path) + ".tmp").unlink(missing_ok=True)
     seen = None
-    with log_path.open("a" if append else "w") as log:
+    with log_path.open("a" if append else "w", encoding="utf-8", errors="replace") as log:
         proc = subprocess.Popen(
-            command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+            command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
         )
         output = proc.stdout
         if output is None:

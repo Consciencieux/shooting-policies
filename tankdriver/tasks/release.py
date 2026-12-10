@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 from tankdriver.experiment import TEST_PAIRS, file_reference, release_budget_met, write_json
 from tankdriver.paths import ROOT
+from tankdriver.progress import configure_terminal
 from tankdriver.tasks.benchmark import (
     DODGE, FIXED_OPPONENTS, benchmark_conditions, committed, matches, qualify,
 )
@@ -122,7 +123,7 @@ def format_notes(tag, metadata, report, champion):
         f"- 训练仓库提交：`{training.get('commit', 'unknown')}`",
         f"- 游戏仓库提交：`{game.get('commit', 'unknown')}`",
         f"- 训练档位：`{args.get('preset', 'unknown')}`（PPO {progress.get('ppo_rounds', '?')} 轮，每组 {args.get('matches', '?')} 场，采样 {progress.get('sampled_decisions', '?')} 步，更新 {progress.get('optimizer_updates', '?')} 次）",
-        f"- 运行环境：Python `{env.get('python', '?')}` · torch `{pkgs.get('torch', '?')}` · Godot `{env.get('godot', '?')}` · .NET `{env.get('dotnet_sdk', '?')}`",
+        f"- 运行环境：Python `{env.get('python', '?')}` / torch `{pkgs.get('torch', '?')}` / Godot `{env.get('godot', '?')}` / .NET `{env.get('dotnet_sdk', '?')}`",
         f"- 起点权重：`{inputs.get('init', {}).get('sha256', '从零随机初始化')}`",
         f"- 模型指纹：`driver.onnx` `{artifacts.get('driver.onnx', '?')}` / `driver.pt` `{artifacts.get('driver.pt', '?')}`",
         "",
@@ -188,6 +189,7 @@ def prepare_release(candidate, summary, tag, output, repo=None):
 
 
 def main():
+    configure_terminal()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--candidate", type=Path, required=True)

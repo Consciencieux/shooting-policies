@@ -158,7 +158,7 @@ def evaluate(args, folder, model, scenarios, pairs, seed, goal=TEST_GOAL, title=
     if board:
         board.open(title, [
             (scenario.name, scenario.name, f"{scenario.rival}，{'有道具' if scenario.items else '经典'}"
-             if scenario.drill == "match" else f"躲弹练习 · {scenario.drill}", pairs * 2)
+             if scenario.drill == "match" else f"躲弹练习 ({scenario.drill})", pairs * 2)
             for scenario in scenarios
         ])
 

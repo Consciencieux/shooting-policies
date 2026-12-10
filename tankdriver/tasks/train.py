@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 from time import monotonic
@@ -14,12 +15,12 @@ import torch
 
 from tankdriver.arena import Scenario, evaluate, evaluate_builtin, prepare_game, rollout
 from tankdriver.experiment import (
-    DEFAULT_WORKERS, PPO, add_budget, file_reference, record_ppo, record_run,
+    PPO, add_budget, default_workers, file_reference, record_ppo, record_run,
     save_selected, set_budget,
 )
 from tankdriver.paths import ROOT
 from tankdriver.policy import Driver, RECORD, export
-from tankdriver.progress import Progress, Tally
+from tankdriver.progress import Progress, Tally, configure_terminal
 from tankdriver.ppo import (
     IMITATION_EPOCHS, LEARNING_RATE, SAMPLING_QUOTAS, batches,
     discounted_returns, imitate, ppo, prepare_advantages, quota_counts,
@@ -46,13 +47,47 @@ def default_game():
     return ROOT.parent.parent / "Development" / "Tank-Trouble"
 
 
+def _find_windows_godot():
+    roots = [
+        Path(os.environ["ProgramFiles"]) if os.environ.get("ProgramFiles") else None,
+        Path(r"D:\Program Files"),
+        Path.home() / "Applications",
+        Path.home() / "Downloads",
+    ]
+    candidates = []
+    for root in roots:
+        if root is None or not root.is_dir():
+            continue
+        for exe in root.glob("Godot*/*.exe"):
+            name = exe.name.lower()
+            if "godot" not in name:
+                continue
+            score = (
+                1 if "mono" in name or "mono" in exe.parent.name.lower() else 0,
+                1 if "console" in name else 0,
+                exe.parent.name.lower(),
+            )
+            candidates.append((score, exe))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return str(candidates[0][1])
+
+
 def default_godot():
     if os.getenv("GODOT"):
         return os.environ["GODOT"]
-    if sys.platform == "darwin" and not shutil.which("godot"):
-        bundle = Path("/Applications/Godot_mono.app/Contents/MacOS/Godot")
-        if bundle.is_file():
-            return str(bundle)
+    if shutil.which("godot"):
+        return "godot"
+    if sys.platform == "darwin":
+        for app in ("Godot_mono.app", "Godot.app"):
+            bundle = Path("/Applications") / app / "Contents" / "MacOS" / "Godot"
+            if bundle.is_file():
+                return str(bundle)
+    elif sys.platform == "win32":
+        found = _find_windows_godot()
+        if found:
+            return found
     return "godot"
 
 
@@ -137,7 +172,7 @@ def collect_category(args, folder, category, assignments, mode, model, seed):
         "demonstration": "示范对局",
         "dagger": "DAgger 纠偏",
     }
-    title = f"{labels.get(category, category)} · {mode}"
+    title = f"{labels.get(category, category)} ({mode})"
     if board:
         board.open(title, [
             (f"job-{index}", scenario.name, scenario.rival, count)
@@ -470,42 +505,75 @@ def train(args, parser):
     )
 
 
+def _format_failure(error, run_dir):
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"子进程超时（{error.timeout} 秒），请检查日志目录：{run_dir}"
+    if isinstance(error, subprocess.CalledProcessError):
+        cmd = " ".join(str(part) for part in error.cmd[:4])
+        return f"子进程执行失败（退出码 {error.returncode}）：{cmd} ...，请检查日志目录：{run_dir}"
+    return f"运行失败：{error}"
+
+
 def main():
-    parser = argparse.ArgumentParser(prog="train")
-    parser.add_argument("--game", type=Path, default=default_game())
-    parser.add_argument("--godot", default=default_godot())
-    parser.add_argument("--run", type=Path)
-    parser.add_argument("--demo", nargs="+", type=Path)
+    configure_terminal()
+    parser = argparse.ArgumentParser(
+        prog="train",
+        description="训练、评估或正式复测 Tank Trouble 坦克 AI。",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "常用示例:\n"
+            "  uv run --locked python -m tankdriver.tasks.train --choose\n"
+            "  uv run --locked python -m tankdriver.tasks.train --preset quick --run runs/smoke\n"
+            "  uv run --locked python -m tankdriver.tasks.train --benchmark runs/v0.2.0/candidate/driver.onnx "
+            "--baseline models/v0.1.0/driver.onnx --run runs/v0.2.0\n"
+        ),
+    )
+    parser.add_argument("--game", type=Path, default=default_game(), help="Tank-Trouble 游戏源码目录")
+    parser.add_argument("--godot", default=default_godot(), help="Godot .NET 控制台可执行文件路径")
+    parser.add_argument("--run", type=Path, help="输出与日志目录（默认 runs/pilot）")
+    parser.add_argument("--demo", nargs="+", type=Path, help="离线示范样本 .bin 文件")
     add_budget(parser, default=None)
-    parser.add_argument("--iterations", type=int)
-    parser.add_argument("--archive", type=Path, help="Fixed ONNX opponent always retained in the training pool")
-    parser.add_argument("--baseline", type=Path, help="Champion ONNX used by --benchmark")
-    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
-    parser.add_argument("--timeout", type=int, default=1800)
-    parser.add_argument("--seed", type=int, default=731)
+    parser.add_argument("--iterations", type=int, help="覆盖训练轮数")
+    parser.add_argument("--archive", type=Path, help="训练期保留在历史池并对标门禁的基线 ONNX")
+    parser.add_argument("--baseline", type=Path, help="正式复测对比的上一代冠军 ONNX（需配合 --benchmark）")
+    parser.add_argument("--workers", type=int, default=default_workers(), help="并行采样进程数")
+    parser.add_argument("--timeout", type=int, default=1800, help="单次采样进程超时秒数")
+    parser.add_argument("--seed", type=int, default=731, help="随机种子")
     evaluation = parser.add_mutually_exclusive_group()
-    evaluation.add_argument("--benchmark", type=Path)
-    evaluation.add_argument("--eval-only", type=Path)
-    parser.add_argument("--hide-items", action="store_true")
-    parser.add_argument("--players", choices=(2, 3, 4), type=int, default=2)
-    parser.add_argument("--pairs", type=int, default=32)
-    parser.add_argument("--pairs-per-job", type=int, default=4)
-    parser.add_argument("--choose", action="store_true")
+    evaluation.add_argument("--benchmark", type=Path, help="对指定 ONNX 运行正式复测")
+    evaluation.add_argument("--eval-only", type=Path, help="对指定 ONNX 运行快速诊断对局")
+    parser.add_argument("--hide-items", action="store_true", help="快速诊断时隐藏道具信息（需配合 --eval-only）")
+    parser.add_argument("--players", choices=(2, 3, 4), type=int, default=2, help="快速诊断上阵车数")
+    parser.add_argument("--pairs", type=int, default=32, help="快速诊断每模式地图对数")
+    parser.add_argument("--pairs-per-job", type=int, default=4, help="快速诊断单进程地图对数")
+    parser.add_argument("--choose", action="store_true", help="打开交互式配置面板")
+    parser.add_argument("-q", "--quiet", action="store_true", help="静默进度条输出，仅保留关键结果与告警")
     initial = parser.add_mutually_exclusive_group()
-    initial.add_argument("--resume", type=Path)
-    initial.add_argument("--init", type=Path)
+    initial.add_argument("--resume", type=Path, help="从已有 iter-*/resume.pt 断点恢复训练")
+    initial.add_argument("--init", type=Path, help="接力训练的初始 .pt 权重文件")
     args = parser.parse_args()
 
     if args.run is None:
         args.run = args.resume.resolve().parents[3] if args.resume else Path("runs/pilot")
     args.run = args.run.resolve()
     args.game = args.game.resolve()
+
+    explicit_task = any((args.preset, args.resume, args.eval_only, args.benchmark, args.init, args.demo))
+    if args.choose or (not explicit_task and sys.stdin.isatty() and sys.stdout.isatty()):
+        from tankdriver.panel import choose
+        if choose(args) is None:
+            print("已取消。")
+            return
+    elif not explicit_task:
+        parser.error("请指定任务参数（例如 --preset quick/scratch、--benchmark、--eval-only 或 --choose）")
+
     args.run.mkdir(parents=True, exist_ok=True)
 
     if args.baseline and not args.benchmark:
         parser.error("--baseline requires --benchmark")
     if args.hide_items and not args.eval_only:
         parser.error("--hide-items requires --eval-only")
+
     if args.benchmark:
         for path in (args.benchmark, args.baseline):
             if path is not None and not path.is_file():
@@ -514,10 +582,23 @@ def main():
             parser.error("--workers and --timeout must be positive")
         if not (args.game / "TankGame.csproj").is_file():
             parser.error(f"Tank Trouble source not found in {args.game}. Set --game.")
-        args.godot = shutil.which(args.godot) or args.godot
-        args.board = Progress()
+        editor = shutil.which(args.godot)
+        if not editor:
+            parser.error(f"Godot .NET editor not found: {args.godot}. Set --godot or GODOT.")
+        args.godot = str(Path(editor).absolute())
+        if not shutil.which("dotnet"):
+            parser.error("Install the .NET 11 SDK and add dotnet to PATH.")
+        args.board = Progress(quiet=args.quiet)
         from tankdriver.tasks.benchmark import run_benchmark
-        raise SystemExit(0 if run_benchmark(args, args.benchmark, args.baseline) else 1)
+        try:
+            passed = run_benchmark(args, args.benchmark, args.baseline)
+        except KeyboardInterrupt:
+            print("\n已中断。", file=sys.stderr)
+            raise SystemExit(130)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError, OSError) as error:
+            print(_format_failure(error, args.run), file=sys.stderr)
+            raise SystemExit(1)
+        raise SystemExit(0 if passed else 1)
 
     if args.resume:
         metadata_path = args.run / "metadata.json"
@@ -528,43 +609,31 @@ def main():
         args.matches = args.matches if args.matches is not None else previous["matches"]
         args.iterations = args.iterations if args.iterations is not None else previous["iterations"]
         args.archive = args.archive or (Path(previous["archive"]) if previous.get("archive") else None)
-    elif args.preset is None:
+    elif args.preset is None and not args.eval_only:
         args.preset = "standard" if args.init else "scratch"
 
-    explicit_standard = args.preset == "standard" and not (args.init or args.resume or args.eval_only)
-    if explicit_standard:
-        parser.error("--preset standard requires --init with a trained Driver checkpoint")
-    if args.preset == "scratch" and args.init:
-        parser.error("--preset scratch starts from fresh weights and cannot use --init")
-    if args.preset not in ("quick", "standard", "scratch"):
-        parser.error("--preset must be quick, standard, or scratch")
-    if args.resume is None and args.preset == "standard" and args.init is None:
-        parser.error("--preset standard requires --init with a trained Driver checkpoint")
-
-    if args.iterations is None:
-        set_budget(args, "iterations")
-    else:
-        if args.matches is None:
+    if not args.eval_only:
+        if args.preset == "standard" and not (args.init or args.resume):
+            parser.error("--preset standard requires --init with a trained Driver checkpoint")
+        if args.preset == "scratch" and args.init:
+            parser.error("--preset scratch starts from fresh weights and cannot use --init")
+        if args.preset not in ("quick", "standard", "scratch"):
+            parser.error("--preset must be quick, standard, or scratch")
+        if args.iterations is None:
+            set_budget(args, "iterations")
+        elif args.matches is None:
             from tankdriver.experiment import PRESETS
             args.matches = PRESETS[args.preset].matches
-    if min(args.iterations, args.matches, args.workers, args.timeout) <= 0 or args.matches % 2:
-        parser.error("Iterations, workers and timeout must be positive; matches must be an even number")
-    if min(args.pairs, args.pairs_per_job) <= 0:
-        parser.error("Pairs and pairs-per-job must be positive")
+        if min(args.iterations, args.matches, args.workers, args.timeout) <= 0 or args.matches % 2:
+            parser.error("Iterations, workers and timeout must be positive; matches must be an even number")
+
+    if min(args.workers, args.timeout, args.pairs, args.pairs_per_job) <= 0:
+        parser.error("Workers, timeout, pairs and pairs-per-job must be positive")
     for path in (args.init, args.resume, args.archive, *(args.demo or []), args.eval_only):
         if path is not None and not path.is_file():
             parser.error(f"Input file not found: {path}")
     if args.archive:
         args.archive = args.archive.resolve()
-
-    if not (args.resume or args.eval_only or args.init or args.demo):
-        from tankdriver.panel import choose
-        if args.choose:
-            if choose(args) is None:
-                print("已取消。")
-                return
-            if args.iterations is None:
-                set_budget(args, "iterations")
 
     editor = shutil.which(args.godot)
     if not editor:
@@ -575,32 +644,46 @@ def main():
     if not (args.game / "TankGame.csproj").is_file():
         parser.error(f"Tank Trouble source not found in {args.game}. Set --game.")
 
-    args.board = Progress()
+    args.board = Progress(quiet=args.quiet)
     torch.set_num_threads(2)
     torch.manual_seed(args.seed)
 
-    if args.eval_only:
-        with tempfile.TemporaryDirectory(prefix="tank-diagnostic-") as temporary:
-            args.staged = Path(temporary) / "game"
-            prepare_game(args.godot, args.game, args.staged, args.run / "diagnostic")
-            evaluate_builtin(args, args.eval_only.resolve(), args.pairs, args.run / "diagnostic", args.players)
-        return
+    try:
+        if args.eval_only:
+            with tempfile.TemporaryDirectory(prefix="tank-diagnostic-") as temporary:
+                args.staged = Path(temporary) / "game"
+                prepare_game(args.godot, args.game, args.staged, args.run / "diagnostic")
+                evaluate_builtin(args, args.eval_only.resolve(), args.pairs, args.run / "diagnostic", args.players)
+            return
 
-    with tempfile.TemporaryDirectory(prefix="tank-train-") as temporary:
-        args.staged = Path(temporary) / "game"
-        args.board.open("准备游戏环境", [
-            ("copy", "游戏副本", "复制源码", 1),
-            ("build", "游戏副本", "编译 .NET 11", 1),
-            ("import", "Godot", "导入资源", 1),
-        ])
-        try:
-            prepare_game(
-                args.godot, args.game, args.staged, args.run / "candidate" / "work",
-                on_step=lambda step: args.board.set(step, 1, "完成"),
+        with tempfile.TemporaryDirectory(prefix="tank-train-") as temporary:
+            args.staged = Path(temporary) / "game"
+            args.board.open("准备游戏环境", [
+                ("copy", "游戏副本", "复制源码", 1),
+                ("build", "游戏副本", "编译 .NET 11", 1),
+                ("import", "Godot", "导入资源", 1),
+            ])
+            try:
+                prepare_game(
+                    args.godot, args.game, args.staged, args.run / "candidate" / "work",
+                    on_step=lambda step: args.board.set(step, 1, "完成"),
+                )
+            finally:
+                args.board.close()
+            train(args, parser)
+    except KeyboardInterrupt:
+        from tankdriver.panel import latest_resume
+        print("\n已中断。", file=sys.stderr)
+        pending = latest_resume(args.run, args.iterations)
+        if pending is not None:
+            print(
+                f"可通过以下命令接着训练：\n  uv run --locked python -m tankdriver.tasks.train --resume {pending}",
+                file=sys.stderr,
             )
-        finally:
-            args.board.close()
-        train(args, parser)
+        raise SystemExit(130)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError, OSError) as error:
+        print(_format_failure(error, args.run), file=sys.stderr)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
