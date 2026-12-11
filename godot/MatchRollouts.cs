@@ -23,12 +23,14 @@ public partial class MatchRollouts : Node
 {
     // A shell is only worth evading when its future path can reach the hull inside this window.
     private const float ThreatHorizon = .85f;
-    // Must match MatchController's per-decision interval: 4 physics ticks at 60 Hz.
-    private const float DecisionStep = 4f / 60f;
+    // MatchController runs Tank.Move once per physics tick, 60 of them per second.
+    private const float PhysicsStep = 1f / 60f;
     private const int ThreatBounces = 3;
     private const float BounceGap = .02f;
 
-    private readonly List<(Vector2 Start, Vector2 End)> threatPath = new();
+    // Each entry is the traced polyline of one shell with cumulative arc length, so a position at
+    // a given future time is known and can be compared against the hull at that same time.
+    private readonly List<List<(Vector2 Point, float Arc)>> shellTracks = new();
     private readonly List<(int Drive, int Turn)> maneuvers = new()
     {
         (1, 0), (1, -1), (1, 1),
@@ -129,11 +131,13 @@ public partial class MatchRollouts : Node
         return ((drive + 1) * 3 + turn + 1) * 2 + (fire ? 1 : 0);
     }
 
-    // Ray-traces every shell in flight, including wall bounces, and returns whether any future
-    // path sweeps the hull inside ThreatHorizon. Fills threatPath with the traced segments.
-    private bool TraceThreats()
+    // Ray-traces every shell in flight, including wall bounces, and stores its path with cumulative
+    // arc length so later samples can ask where that shell is at a given future time. Returns
+    // whether any path sweeps the hull where it stands now, which decides if evasion runs at all.
+    private bool TraceShells()
     {
-        threatPath.Clear();
+        shellTracks.Clear();
+        bool threatened = false;
         float clearance = rules.TankRadius + rules.ShotRadius + 4f;
         var space = match.GetWorld2D().DirectSpaceState;
         foreach (var shot in match.Shots)
@@ -141,6 +145,7 @@ public partial class MatchRollouts : Node
             float reach = Mathf.Min(ThreatHorizon, shot.Life) * rules.ShotSpeed;
             if (reach <= 1f) continue;
             if (shot.Position.DistanceTo(self.Position) > reach + clearance) continue;
+            var track = new List<(Vector2 Point, float Arc)> { (shot.Position, 0f) };
             Vector2 origin = shot.Position;
             Vector2 direction = shot.Direction;
             float remaining = reach;
@@ -151,12 +156,12 @@ public partial class MatchRollouts : Node
                 Vector2 end = hit.Count > 0 ? hit["position"].AsVector2() : origin + direction * remaining;
                 float length = origin.DistanceTo(end);
                 if (length < 1f) break;
+                track.Add((end, track[^1].Arc + length));
                 // A shell that already passed the hull stays harmless unless a bounce brings it back.
                 if (bounce > 0 || direction.Dot(self.Position - origin) > 0f)
                 {
-                    threatPath.Add((origin, end));
                     var closest = Geometry2D.GetClosestPointToSegment(self.Position, origin, end);
-                    if (closest.DistanceTo(self.Position) < clearance) return true;
+                    if (closest.DistanceTo(self.Position) < clearance) threatened = true;
                 }
                 if (hit.Count == 0) break;
                 Vector2 normal = hit["normal"].AsVector2().Normalized();
@@ -164,20 +169,31 @@ public partial class MatchRollouts : Node
                 remaining -= length;
                 origin = end + normal * BounceGap;
             }
+            if (track.Count > 1) shellTracks.Add(track);
         }
-        return false;
+        return threatened;
     }
 
-    private float PathDistance(Vector2 point)
+    // Position of one shell after travelling the given arc length, as a distance to the point.
+    // Past the traced end the shell is out of reach of this horizon, so it stops constraining.
+    private float TrackDistance(List<(Vector2 Point, float Arc)> track, float travelled, Vector2 point)
     {
-        float best = float.PositiveInfinity;
-        foreach (var (start, end) in threatPath)
-            best = Mathf.Min(best, Geometry2D.GetClosestPointToSegment(point, start, end).DistanceTo(point));
-        return best;
+        if (travelled > track[^1].Arc) return float.PositiveInfinity;
+        for (int index = 1; index < track.Count; index++)
+        {
+            if (travelled > track[index].Arc) continue;
+            var from = track[index - 1];
+            var to = track[index];
+            float span = to.Arc - from.Arc;
+            float portion = span <= .0001f ? 1f : (travelled - from.Arc) / span;
+            return point.DistanceTo(from.Point.Lerp(to.Point, portion));
+        }
+        return point.DistanceTo(track[^1].Point);
     }
 
-    // Replays Tank.Move for one candidate command and reports the smallest distance the hull keeps
-    // from the traced shell path. Wall contact mirrors Tank.Move: blocked travel is discarded.
+    // Replays Tank.Move for one candidate command at the engine's physics step and reports the
+    // closest the hull ever gets to a shell at the same moment in time. Wall contact mirrors
+    // Tank.Move: blocked travel is discarded.
     private float SimulateClearance(int drive, int turn, int steps, out bool blocked)
     {
         blocked = false;
@@ -185,13 +201,13 @@ public partial class MatchRollouts : Node
         float speed = self.Speed;
         Vector2 position = self.Position;
         float clearance = float.PositiveInfinity;
-        for (int step = 0; step < steps; step++)
+        for (int step = 1; step <= steps; step++)
         {
-            rotation += turn * Mathf.DegToRad(rules.TurnDegrees) * DecisionStep;
+            rotation += turn * Mathf.DegToRad(rules.TurnDegrees) * PhysicsStep;
             float target = drive * (drive >= 0 ? rules.Forward : rules.Reverse);
             speed = Mathf.MoveToward(
-                speed, target, (target == 0f ? rules.Brake : rules.Acceleration) * DecisionStep);
-            Vector2 next = position + Vector2.Right.Rotated(rotation) * speed * DecisionStep;
+                speed, target, (target == 0f ? rules.Brake : rules.Acceleration) * PhysicsStep);
+            Vector2 next = position + Vector2.Right.Rotated(rotation) * speed * PhysicsStep;
             if (!next.IsEqualApprox(position))
             {
                 if (!match.ClearLine(position, next, rules.TankRadius))
@@ -204,7 +220,9 @@ public partial class MatchRollouts : Node
                     position = next;
                 }
             }
-            clearance = Mathf.Min(clearance, PathDistance(position));
+            float time = step * PhysicsStep;
+            foreach (var track in shellTracks)
+                clearance = Mathf.Min(clearance, TrackDistance(track, time * rules.ShotSpeed, position));
         }
         return clearance;
     }
@@ -212,8 +230,8 @@ public partial class MatchRollouts : Node
     private bool TryEvade(out int drive, out int turn)
     {
         drive = turn = 0;
-        if (!TraceThreats()) return false;
-        int steps = Mathf.Max(1, Mathf.CeilToInt(ThreatHorizon / DecisionStep));
+        if (!TraceShells()) return false;
+        int steps = Mathf.Max(1, Mathf.CeilToInt(ThreatHorizon / PhysicsStep));
         float best = float.NegativeInfinity;
         foreach (var (candidateDrive, candidateTurn) in maneuvers)
         {
