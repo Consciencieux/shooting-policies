@@ -33,6 +33,12 @@ TEST_SECONDS = 90
 TEST_GOAL = 5
 TEST_MAX_ROUNDS = 40
 
+DIFFICULTY_NAMES = {0: "简单人机", 1: "中等人机", 2: "困难人机"}
+
+
+def condition_name(scenario):
+    return "历史模型" if scenario.opponent else DIFFICULTY_NAMES[scenario.difficulty]
+
 
 def default_workers():
     return min(8, max(2, (os.cpu_count() or 4) // 2))

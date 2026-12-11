@@ -128,9 +128,7 @@ def run_benchmark(args, model, baseline=None):
     }
     summary_path = out / "summary.json"
     write_json(summary_path, report)
-    promoted = None
-    if passed and (budget_met or report["release_eligible"]):
-        promoted = promote_model(model, args, provenance, summary_path)
+    promoted = promote_model(model, args, provenance, summary_path) if report["release_eligible"] else None
     if promoted:
         report["promoted"] = str(promoted)
         write_json(summary_path, report)

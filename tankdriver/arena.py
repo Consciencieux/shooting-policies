@@ -9,7 +9,7 @@ import subprocess
 
 import numpy as np
 
-from tankdriver.experiment import TEST_GOAL, TEST_MAX_ROUNDS, TEST_SECONDS
+from tankdriver.experiment import TEST_GOAL, TEST_MAX_ROUNDS, TEST_SECONDS, condition_name
 from tankdriver.paths import GODOT
 from tankdriver.policy import RECORD
 from tankdriver.progress import Tally, run_process
@@ -152,7 +152,7 @@ def evaluate(args, folder, model, scenarios, pairs, seed, goal=TEST_GOAL, title=
             (
                 scenario.name,
                 scenario.name,
-                f"{'历史模型' if scenario.opponent else '困难人机'}，{'有道具' if scenario.items else '经典'}",
+                f"{condition_name(scenario)}，{'有道具' if scenario.items else '经典'}",
                 pairs * 2,
             )
             for scenario in scenarios

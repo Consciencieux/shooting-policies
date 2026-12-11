@@ -19,13 +19,15 @@ class Driver(nn.Module):
             nn.Flatten(),
             nn.Linear(792, 48),
         )
+        # Every shell in the observation is encoded; the pool below is what drops unfilled slots.
         self.shell = nn.Sequential(
             nn.Linear(5, 24),
             nn.SiLU(),
             nn.Linear(24, 12),
+            nn.ReLU(),
         )
         self.body = nn.Sequential(
-            nn.Linear(40 + 30 + 14 + 48 + 60, 192),
+            nn.Linear(40 + 30 + 14 + 48 + 24, 192),
             nn.LayerNorm(192),
             nn.SiLU(),
             nn.Linear(192, 128),
@@ -51,23 +53,18 @@ class Driver(nn.Module):
         batch = board.shape[0]
         maze = self.map(board[:, 204:].reshape(-1, 5, 9, 11))
         shells = board[:, 70:190].reshape(batch, 20, 6)
-        shell_distance = shells[..., :2].square().sum(dim=-1)
-        shell_distance = torch.where(
-            shells[..., 5] > 0.5,
-            shell_distance,
-            torch.full_like(shell_distance, float("inf")),
-        )
-        nearest = torch.topk(shell_distance, k=5, dim=-1, largest=False).indices
-        selected = torch.gather(shells, 1, nearest.unsqueeze(-1).expand(-1, -1, 6))
-        shell_mask = (selected[..., 5:6] > 0.5).to(board.dtype)
-        shell_features = (self.shell(selected[..., :5]) * shell_mask).flatten(1)
+        shell_mask = (shells[..., 5:6] > 0.5).to(board.dtype)
+        encoded = self.shell(shells[..., :5]) * shell_mask
+        peak = encoded.amax(dim=1)
+        mean = encoded.sum(dim=1) / shell_mask.sum(dim=1).clamp_min(1.0)
         return self.body(torch.cat(
             (
                 board[:, :40],
                 board[:, 40:70].reshape(batch, 30),
                 board[:, 190:204],
                 maze,
-                shell_features,
+                peak,
+                mean,
             ),
             dim=1,
         ))
@@ -84,6 +81,16 @@ class Driver(nn.Module):
 
     def forward(self, board):
         return self.logits(self.features(board))
+
+
+def probe_boards():
+    """Inputs used to verify the exported graph: an empty board and one with live shells."""
+    empty = torch.zeros(1, WIDTH)
+    generator = torch.Generator().manual_seed(20261211)
+    noisy = torch.rand(1, WIDTH, generator=generator)
+    slots = noisy[0, 70:190].view(20, 6)
+    slots[:, 5] = (torch.arange(20) % 2).to(torch.float32)
+    return empty, noisy
 
 
 def export(model, path, sample=None):
@@ -109,6 +116,10 @@ def export(model, path, sample=None):
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = opts.inter_op_num_threads = 1
     session = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
+    probes = [sample, *probe_boards()]
     with torch.no_grad():
-        predicted = cast(np.ndarray, session.run(None, {"board": sample.numpy()})[0])
-        np.testing.assert_allclose(predicted, model(sample).numpy(), atol=2e-5, rtol=2e-5)
+        for probe in probes:
+            predicted = cast(np.ndarray, session.run(None, {"board": probe.numpy()})[0])
+            if predicted.shape != (1, ACTIONS):
+                raise RuntimeError(f"{path}: actions shape {predicted.shape} != (1, {ACTIONS})")
+            np.testing.assert_allclose(predicted, model(probe).numpy(), atol=2e-5, rtol=2e-5)

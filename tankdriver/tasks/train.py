@@ -15,7 +15,7 @@ import torch
 
 from tankdriver.arena import Scenario, evaluate, evaluate_builtin, prepare_game, rollout
 from tankdriver.experiment import (
-    PPO, TEST_SECONDS, add_budget, default_workers, file_reference,
+    PPO, TEST_SECONDS, add_budget, condition_name, default_workers, file_reference,
     record_ppo, record_run, save_selected, set_budget,
 )
 from tankdriver.paths import ROOT
@@ -152,7 +152,7 @@ def collect_rollouts(args, folder, model, history, iteration):
             (
                 f"job-{index}",
                 scenario.name,
-                f"{'历史模型' if scenario.opponent else '困难人机'}，{'有道具' if scenario.items else '经典'}",
+                f"{condition_name(scenario)}，{'有道具' if scenario.items else '经典'}",
                 count,
             )
             for scenario, count, index in jobs
@@ -187,7 +187,7 @@ def collect_imitation(args, folder, mode, model, count, title, seed_offset):
             (
                 f"job-{index}",
                 scenario.name,
-                f"{BOT_NAMES[scenario.difficulty]}，{'有道具' if scenario.items else '经典'}",
+                f"{condition_name(scenario)}，{'有道具' if scenario.items else '经典'}",
                 total,
             )
             for index, (scenario, total) in enumerate(jobs)
@@ -276,8 +276,6 @@ def train(args, parser):
                 "win": 1.0,
                 "loss": -1.0,
                 "draw": -1.0,
-                "anti_camp_2s_under_40px": -0.08,
-                "maze_approach_out_of_sight": 0.15,
             },
         },
     )
@@ -287,7 +285,7 @@ def train(args, parser):
     start = 1
     history = []
     selected = work / "init.onnx"
-    best_score = (-1.0, -999)
+    best_score = (-1.0, -1.0, -999) if args.archive else (-1.0, -999)
 
     if args.resume:
         state = torch.load(args.resume, weights_only=True)

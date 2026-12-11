@@ -21,6 +21,21 @@ public sealed record MatchJob(
 
 public partial class MatchRollouts : Node
 {
+    // A shell is only worth evading when its future path can reach the hull inside this window.
+    private const float ThreatHorizon = .85f;
+    // Must match MatchController's per-decision interval: 4 physics ticks at 60 Hz.
+    private const float DecisionStep = 4f / 60f;
+    private const int ThreatBounces = 3;
+    private const float BounceGap = .02f;
+
+    private readonly List<(Vector2 Start, Vector2 End)> threatPath = new();
+    private readonly List<(int Drive, int Turn)> maneuvers = new()
+    {
+        (1, 0), (1, -1), (1, 1),
+        (-1, 0), (-1, -1), (-1, 1),
+        (0, 0), (0, -1), (0, 1),
+    };
+
     private MatchJob job = null!;
     private MatchController match = null!;
     private MatchRules rules = null!;
@@ -33,11 +48,9 @@ public partial class MatchRollouts : Node
     private readonly List<object> results = new();
     private readonly Bindings bindings = new();
 
-    private int number, round, seat, wins, losses, draws, decisionCount;
+    private int number, round, seat, wins, losses, draws;
     private int[] pickups = new int[5], uses = new int[5];
     private bool ended, settled;
-    private Vector2 anchorPos;
-    private float prevPathDist = -1f;
 
     public override void _Ready()
     {
@@ -90,9 +103,6 @@ public partial class MatchRollouts : Node
         self = match.Tanks[seat];
         enemy = match.Tanks[1 - seat];
         settled = false;
-        decisionCount = 0;
-        anchorPos = self.Position;
-        prevPathDist = -1f;
         self.Driver = new PolicyDriver(new BoardObservation(match, self), Choose);
         if (opponent != null)
             enemy.Driver = new PolicyDriver(
@@ -102,7 +112,7 @@ public partial class MatchRollouts : Node
     }
 
     // Demonstration labels for the warm start; mirrors Tank-Trouble/training/Rollouts.cs.
-    private static int Demonstrate(float[] b)
+    private int Demonstrate(float[] b)
     {
         bool seek = b[25] > 0 && b[4] > 0 && (b[13] == 0 || b[20] < .12f) && b[24] < .55f;
         bool engage = !seek && b[13] > 0;
@@ -110,14 +120,113 @@ public partial class MatchRollouts : Node
         float angle = Mathf.Atan2(b[target + 1], b[target]);
         int turn = Mathf.Abs(angle) > .095f ? Math.Sign(angle) : 0;
         int drive = Mathf.Abs(angle) < .76f ? 1 : 0;
-        if (engage && b[12] < .31f) drive = 0;
-        if (b[30] > 0 && b[33] < .85f)
+        if (TryEvade(out int evadeDrive, out int evadeTurn))
         {
-            int escape = b[31] >= 0 ? 1 : -1;
-            if ((escape > 0 ? b[35] : b[36]) > 0) drive = escape;
+            drive = evadeDrive;
+            turn = evadeTurn;
         }
         bool fire = b[1] < .13f && b[2] < 1 && (b[34] > 0 || b[13] > 0 && b[10] > .99f);
         return ((drive + 1) * 3 + turn + 1) * 2 + (fire ? 1 : 0);
+    }
+
+    // Ray-traces every shell in flight, including wall bounces, and returns whether any future
+    // path sweeps the hull inside ThreatHorizon. Fills threatPath with the traced segments.
+    private bool TraceThreats()
+    {
+        threatPath.Clear();
+        float clearance = rules.TankRadius + rules.ShotRadius + 4f;
+        var space = match.GetWorld2D().DirectSpaceState;
+        foreach (var shot in match.Shots)
+        {
+            float reach = Mathf.Min(ThreatHorizon, shot.Life) * rules.ShotSpeed;
+            if (reach <= 1f) continue;
+            if (shot.Position.DistanceTo(self.Position) > reach + clearance) continue;
+            Vector2 origin = shot.Position;
+            Vector2 direction = shot.Direction;
+            float remaining = reach;
+            for (int bounce = 0; bounce <= ThreatBounces && remaining > 1f; bounce++)
+            {
+                var hit = space.IntersectRay(
+                    PhysicsRayQueryParameters2D.Create(origin, origin + direction * remaining, 1));
+                Vector2 end = hit.Count > 0 ? hit["position"].AsVector2() : origin + direction * remaining;
+                float length = origin.DistanceTo(end);
+                if (length < 1f) break;
+                // A shell that already passed the hull stays harmless unless a bounce brings it back.
+                if (bounce > 0 || direction.Dot(self.Position - origin) > 0f)
+                {
+                    threatPath.Add((origin, end));
+                    var closest = Geometry2D.GetClosestPointToSegment(self.Position, origin, end);
+                    if (closest.DistanceTo(self.Position) < clearance) return true;
+                }
+                if (hit.Count == 0) break;
+                Vector2 normal = hit["normal"].AsVector2().Normalized();
+                direction = direction.Bounce(normal).Normalized();
+                remaining -= length;
+                origin = end + normal * BounceGap;
+            }
+        }
+        return false;
+    }
+
+    private float PathDistance(Vector2 point)
+    {
+        float best = float.PositiveInfinity;
+        foreach (var (start, end) in threatPath)
+            best = Mathf.Min(best, Geometry2D.GetClosestPointToSegment(point, start, end).DistanceTo(point));
+        return best;
+    }
+
+    // Replays Tank.Move for one candidate command and reports the smallest distance the hull keeps
+    // from the traced shell path. Wall contact mirrors Tank.Move: blocked travel is discarded.
+    private float SimulateClearance(int drive, int turn, int steps, out bool blocked)
+    {
+        blocked = false;
+        float rotation = self.Rotation;
+        float speed = self.Speed;
+        Vector2 position = self.Position;
+        float clearance = float.PositiveInfinity;
+        for (int step = 0; step < steps; step++)
+        {
+            rotation += turn * Mathf.DegToRad(rules.TurnDegrees) * DecisionStep;
+            float target = drive * (drive >= 0 ? rules.Forward : rules.Reverse);
+            speed = Mathf.MoveToward(
+                speed, target, (target == 0f ? rules.Brake : rules.Acceleration) * DecisionStep);
+            Vector2 next = position + Vector2.Right.Rotated(rotation) * speed * DecisionStep;
+            if (!next.IsEqualApprox(position))
+            {
+                if (!match.ClearLine(position, next, rules.TankRadius))
+                {
+                    speed = 0f;
+                    blocked = true;
+                }
+                else
+                {
+                    position = next;
+                }
+            }
+            clearance = Mathf.Min(clearance, PathDistance(position));
+        }
+        return clearance;
+    }
+
+    private bool TryEvade(out int drive, out int turn)
+    {
+        drive = turn = 0;
+        if (!TraceThreats()) return false;
+        int steps = Mathf.Max(1, Mathf.CeilToInt(ThreatHorizon / DecisionStep));
+        float best = float.NegativeInfinity;
+        foreach (var (candidateDrive, candidateTurn) in maneuvers)
+        {
+            float score = SimulateClearance(candidateDrive, candidateTurn, steps, out bool blocked);
+            if (blocked) score -= 1000f;
+            if (score > best)
+            {
+                best = score;
+                drive = candidateDrive;
+                turn = candidateTurn;
+            }
+        }
+        return true;
     }
 
     private int Choose(float[] board)
@@ -153,34 +262,8 @@ public partial class MatchRollouts : Node
             if (random.NextDouble() < 0.2) action = label;
         }
 
-        float reward = 0f;
-        if (job.Mode == "ppo")
-        {
-            decisionCount++;
-            // Anti-camping: check real net displacement every 2 seconds (30 decisions at 15 Hz).
-            if (decisionCount % 30 == 0)
-            {
-                if (self.Position.DistanceTo(anchorPos) < 40f)
-                    reward -= 0.08f;
-                anchorPos = self.Position;
-            }
-            // Out-of-sight maze approach shaping so random-init policies find enemies without Coach.
-            bool enemyPresent = board[17] > 0.5f;
-            bool enemyVisible = board[13] > 0.5f;
-            float currPathDist = board[16];
-            if (enemyPresent && !enemyVisible)
-            {
-                if (prevPathDist >= 0f)
-                    reward += Mathf.Clamp((prevPathDist - currPathDist) * 0.15f, -0.02f, 0.02f);
-                prevPathDist = currPathDist;
-            }
-            else
-            {
-                prevPathDist = -1f;
-            }
-        }
         if (samples != null)
-            trajectory.Add(((float[])board.Clone(), label, reward));
+            trajectory.Add(((float[])board.Clone(), label, 0f));
         return action;
     }
 
