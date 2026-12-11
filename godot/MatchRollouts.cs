@@ -27,6 +27,8 @@ public partial class MatchRollouts : Node
     private const float PhysicsStep = 1f / 60f;
     private const int ThreatBounces = 3;
     private const float BounceGap = .02f;
+    // Rollout sampling temperature; argmax selection in evaluation is unaffected.
+    private const float SamplingTemperature = .35f;
 
     // Each entry is the traced polyline of one shell with cumulative arc length, so a position at
     // a given future time is known and can be compared against the hull at that same time.
@@ -258,10 +260,13 @@ public partial class MatchRollouts : Node
 
         float[] logits = learner.Predict(board);
         int action = PolicyDriver.Greedy(logits);
-        if (job.Mode == "ppo")
+        if (job.Mode == "ppo" || job.Mode == "dagger")
         {
-            float max = logits.Max();
-            var weights = logits.Select(x => System.Math.Exp(x - max)).ToArray();
+            // Sampling at temperature 1 turns the imitation policy into a random walk: on the same
+            // warm weights it wins 3/96 against the easy bot, against 38/96 for argmax. The scale
+            // below keeps exploration without destroying the rollout it is meant to improve.
+            float max = logits.Max() / SamplingTemperature;
+            var weights = logits.Select(x => System.Math.Exp(x / SamplingTemperature - max)).ToArray();
             double draw = random.NextDouble() * weights.Sum();
             for (int i = 0; i < weights.Length; i++)
             {

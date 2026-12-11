@@ -22,7 +22,10 @@ from tankdriver.paths import ROOT
 from tankdriver.policy import Driver, RECORD, export
 from tankdriver.imitation import IMITATION_EPOCHS, imitate
 from tankdriver.progress import Progress, Tally, configure_terminal
-from tankdriver.ppo import LEARNING_RATE, ppo
+from tankdriver.ppo import (
+    CRITIC_WARMUP_EPOCHS, CRITIC_WARMUP_RATE, LEARNING_RATE, SAMPLING_TEMPERATURE, ppo,
+    warmup_critic,
+)
 
 
 MAX_HISTORY = 6
@@ -267,6 +270,9 @@ def train(args, parser):
         settings={
             "optimizer": "Adam",
             "learning_rate": LEARNING_RATE,
+            "critic_warmup_epochs": CRITIC_WARMUP_EPOCHS,
+            "critic_warmup_rate": CRITIC_WARMUP_RATE,
+            "sampling_temperature": SAMPLING_TEMPERATURE,
             "history_pool_size": MAX_HISTORY,
             "match_seconds": TEST_SECONDS,
             "training_difficulties": list(BOT_LEVELS),
@@ -338,6 +344,8 @@ def train(args, parser):
         data = collect_rollouts(args, folder / "rollouts", rollout_policy, history, iteration)
         progress = 0.0 if args.iterations <= 1 else (iteration - 1) / (args.iterations - 1)
         entropy_weight = PPO.entropy_start + (PPO.entropy_end - PPO.entropy_start) * progress
+        if iteration == 1:
+            warmup_critic(model, data)
         ppo_metrics = ppo(model, optimizer, data, args.board, entropy_weight=entropy_weight)
         record_ppo(folder, ppo_metrics, args.matches)
 

@@ -9,7 +9,53 @@ import torch.nn.functional as F
 from tankdriver.experiment import PPO
 
 
-LEARNING_RATE = 3e-4
+LEARNING_RATE = 1.8e-4
+CRITIC_WARMUP_RATE = 1e-3
+CRITIC_WARMUP_EPOCHS = 3
+# Must stay equal to MatchRollouts.SamplingTemperature. Both log-probability sites below use it, so
+# the PPO ratio describes the distribution that actually sampled the rollout. Export still writes
+# raw logits; greedy play only ranks them, so this scale does not change evaluation.
+SAMPLING_TEMPERATURE = 0.35
+
+
+def discounted_returns(reward, end):
+    rewards = reward.detach().cpu().numpy().astype(np.float32, copy=False)
+    terminals = end.detach().cpu().numpy()
+    returns = np.empty_like(rewards)
+    next_return = 0.0
+    for index in reversed(range(len(rewards))):
+        next_return = float(rewards[index]) + PPO.discount * next_return * (1.0 - float(terminals[index]))
+        returns[index] = next_return
+    return torch.from_numpy(returns)
+
+
+def warmup_critic(model, data, epochs=CRITIC_WARMUP_EPOCHS):
+    """Fit the value head on the first rollout before any policy update.
+
+    Features come from the frozen trunk and only the critic parameters are optimized, so the
+    actor starts from the imitation weights. Without this the first PPO pass assigns advantages
+    from an untrained critic.
+    """
+    x, _, reward, end = data
+    if not len(x):
+        raise RuntimeError("Critic warmup received no decision frames")
+    with torch.no_grad():
+        features = torch.cat([model.features(part) for part in x.split(512)])
+        returns = discounted_returns(reward, end)
+    optimizer = torch.optim.Adam(model.critic.parameters(), lr=CRITIC_WARMUP_RATE)
+    steps = max(1, math.ceil(len(features) / PPO.batch_size))
+    for epoch in range(epochs):
+        total = 0.0
+        for indices in torch.randperm(len(features)).split(PPO.batch_size):
+            loss = F.mse_loss(model.value(features[indices]).ravel(), returns[indices])
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            total += float(loss.detach())
+        print(
+            f"Critic 预热 {epoch + 1}/{epochs}，平均损失 {total / steps:.4f}",
+            flush=True,
+        )
 
 
 def prepare_advantages(model, data):
@@ -19,7 +65,9 @@ def prepare_advantages(model, data):
     with torch.no_grad():
         features = torch.cat([model.features(part) for part in x.split(512)])
         value = model.value(features).squeeze(-1)
-        old = model.logits(features).log_softmax(-1).gather(1, action.long()[:, None]).ravel()
+        old = (model.logits(features) / SAMPLING_TEMPERATURE).log_softmax(-1).gather(
+            1, action.long()[:, None],
+        ).ravel()
         advantages = np.zeros(len(x), np.float32)
         values = value.numpy()
         terminal = end.numpy()
@@ -68,7 +116,9 @@ def ppo(model, optimizer, data, board=None, entropy_weight=PPO.entropy_start):
                 returns = group["returns"][indices]
 
                 features = model.features(x)
-                distribution = torch.distributions.Categorical(logits=model.logits(features))
+                distribution = torch.distributions.Categorical(
+                    logits=model.logits(features) / SAMPLING_TEMPERATURE,
+                )
                 log_prob = distribution.log_prob(action)
                 entropy = distribution.entropy().mean()
                 approx_kl = (old - log_prob).detach().mean()

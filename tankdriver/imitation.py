@@ -7,7 +7,7 @@ import torch.nn.functional as F
 IMITATION_EPOCHS = (16, 12)
 IMITATION_RATE = 2e-3
 IMITATION_BATCH = 256
-LABEL_SMOOTHING = 0.05
+LABEL_SMOOTHING = 0.15
 
 
 def mean_entropy(model, x, batch=2048):
