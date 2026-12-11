@@ -30,6 +30,7 @@ uv run --locked python -m tankdriver.tasks.train --resume runs/v0.3.0/candidate/
 ```
 
 - 默认并发 `--workers` 会按本机 CPU 核心数自动探测（上限 `8`），也可显式传入 `--workers` 覆盖。
+- 从零训练（`scratch` 或未指定 `--init`）会先跑示范与 DAgger 热身（`candidate/work/demonstrations`、`dagger`、`warm.onnx`），再进入 PPO；热身样本步数与 `--matches` 相同，热身阶段的对局只用于采集动作标签。
 - 快速对阵困难人机诊断（结果写入 `diagnostic/`）：可通过 `--eval-only <driver.onnx>` 与 `--pairs` 调整。
 
 ## 过程与溯源记录

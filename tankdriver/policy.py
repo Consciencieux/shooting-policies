@@ -31,7 +31,16 @@ class Driver(nn.Module):
             nn.Linear(192, 128),
             nn.SiLU(),
         )
-        self.actor = nn.Linear(128, ACTIONS)
+        self.drive = nn.Linear(128, 3)
+        self.turn = nn.Linear(128, 3)
+        self.press = nn.Linear(128, 2)
+        self.register_buffer("drive_map", torch.zeros(3, ACTIONS), persistent=False)
+        self.register_buffer("turn_map", torch.zeros(3, ACTIONS), persistent=False)
+        self.register_buffer("press_map", torch.zeros(2, ACTIONS), persistent=False)
+        for action in range(ACTIONS):
+            self.drive_map[action // 6, action] = 1
+            self.turn_map[action // 2 % 3, action] = 1
+            self.press_map[action % 2, action] = 1
         self.critic = nn.Sequential(
             nn.Linear(128, 64),
             nn.SiLU(),
@@ -63,8 +72,12 @@ class Driver(nn.Module):
             dim=1,
         ))
 
+    def heads(self, features):
+        return self.drive(features), self.turn(features), self.press(features)
+
     def logits(self, features):
-        return self.actor(features)
+        drive, turn, press = self.heads(features)
+        return drive @ self.drive_map + turn @ self.turn_map + press @ self.press_map
 
     def value(self, features):
         return self.critic(features)

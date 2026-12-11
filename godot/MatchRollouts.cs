@@ -45,7 +45,8 @@ public partial class MatchRollouts : Node
         {
             job = JsonSerializer.Deserialize<MatchJob>(File.ReadAllText(OS.GetCmdlineUserArgs().Single()))!;
             bindings.Apply();
-            learner = new PolicyModel(File.ReadAllBytes(job.Model));
+            if (job.Mode != "demo")
+                learner = new PolicyModel(File.ReadAllBytes(job.Model));
             if (job.Opponent != "")
                 opponent = new PolicyModel(File.ReadAllBytes(job.Opponent));
             if (job.Mode != "eval")
@@ -100,8 +101,34 @@ public partial class MatchRollouts : Node
             );
     }
 
+    // Demonstration labels for the warm start; mirrors Tank-Trouble/training/Rollouts.cs.
+    private static int Demonstrate(float[] b)
+    {
+        bool seek = b[25] > 0 && b[4] > 0 && (b[13] == 0 || b[20] < .12f) && b[24] < .55f;
+        bool engage = !seek && b[13] > 0;
+        int target = seek ? 22 : engage ? 10 : 14;
+        float angle = Mathf.Atan2(b[target + 1], b[target]);
+        int turn = Mathf.Abs(angle) > .095f ? Math.Sign(angle) : 0;
+        int drive = Mathf.Abs(angle) < .76f ? 1 : 0;
+        if (engage && b[12] < .31f) drive = 0;
+        if (b[30] > 0 && b[33] < .85f)
+        {
+            int escape = b[31] >= 0 ? 1 : -1;
+            if ((escape > 0 ? b[35] : b[36]) > 0) drive = escape;
+        }
+        bool fire = b[1] < .13f && b[2] < 1 && (b[34] > 0 || b[13] > 0 && b[10] > .99f);
+        return ((drive + 1) * 3 + turn + 1) * 2 + (fire ? 1 : 0);
+    }
+
     private int Choose(float[] board)
     {
+        if (job.Mode == "demo")
+        {
+            int demonstration = Demonstrate(board);
+            if (samples != null) trajectory.Add(((float[])board.Clone(), demonstration, 0f));
+            return demonstration;
+        }
+
         float[] logits = learner.Predict(board);
         int action = PolicyDriver.Greedy(logits);
         if (job.Mode == "ppo")
@@ -117,6 +144,13 @@ public partial class MatchRollouts : Node
                     break;
                 }
             }
+        }
+
+        int label = action;
+        if (job.Mode == "dagger")
+        {
+            label = Demonstrate(board);
+            if (random.NextDouble() < 0.2) action = label;
         }
 
         float reward = 0f;
@@ -144,9 +178,9 @@ public partial class MatchRollouts : Node
             {
                 prevPathDist = -1f;
             }
-            if (samples != null)
-                trajectory.Add(((float[])board.Clone(), action, reward));
         }
+        if (samples != null)
+            trajectory.Add(((float[])board.Clone(), label, reward));
         return action;
     }
 
@@ -223,7 +257,7 @@ public partial class MatchRollouts : Node
     {
         await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
         await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
-        learner.Dispose();
+        learner?.Dispose();
         opponent?.Dispose();
         opponent = null;
         GetTree().Quit();

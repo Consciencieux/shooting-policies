@@ -20,12 +20,15 @@ from tankdriver.experiment import (
 )
 from tankdriver.paths import ROOT
 from tankdriver.policy import Driver, RECORD, export
+from tankdriver.imitation import IMITATION_EPOCHS, imitate
 from tankdriver.progress import Progress, Tally, configure_terminal
 from tankdriver.ppo import LEARNING_RATE, ppo
 
 
 MAX_HISTORY = 6
 SELECTION_PAIRS = 8
+BOT_LEVELS = (0, 1, 2)
+BOT_NAMES = {0: "easy", 1: "medium", 2: "hard"}
 
 
 def default_game():
@@ -91,8 +94,26 @@ def load_samples(paths):
     return tuple(torch.from_numpy(records[name].copy()) for name in names)
 
 
+def bot_scenarios(pairs):
+    """Split paired bot matches across easy/medium/hard, classic and items."""
+    keys = [(level, items) for level in BOT_LEVELS for items in (False, True)]
+    counts = {key: 0 for key in keys}
+    for index in range(pairs):
+        counts[keys[index % len(keys)]] += 1
+    jobs = []
+    for (level, items), count in counts.items():
+        if not count:
+            continue
+        mode = "items" if items else "classic"
+        jobs.append((
+            Scenario(f"bot-{BOT_NAMES[level]}-{mode}", items=items, difficulty=level, seconds=TEST_SECONDS),
+            count * 2,
+        ))
+    return jobs
+
+
 def build_jobs(matches, history, archive, iteration):
-    """Build paired real-match rollout jobs: Hard Bot + History/Archive Self-Play."""
+    """Build paired real-match rollout jobs: Bot difficulty ladder + History/Archive self-play."""
     opponents = []
     seen = set()
     for path in [*history, *([archive] if archive else [])]:
@@ -101,19 +122,13 @@ def build_jobs(matches, history, archive, iteration):
             seen.add(resolved)
             opponents.append(resolved)
 
-    # First round or empty pool: 100% vs Hard Bot; later rounds: 50% Hard Bot + 50% History/Archive.
+    # First round or empty pool: 100% bots; later rounds: 50% bots + 50% History/Archive.
     jobs = []
     pairs = matches // 2
     bot_pairs = pairs if not opponents else pairs // 2
     self_pairs = pairs - bot_pairs
 
-    if bot_pairs:
-        classic = (bot_pairs + 1) // 2
-        items = bot_pairs - classic
-        if classic:
-            jobs.append((Scenario("hard-classic", items=False, difficulty=2, seconds=TEST_SECONDS), classic * 2))
-        if items:
-            jobs.append((Scenario("hard-items", items=True, difficulty=2, seconds=TEST_SECONDS), items * 2))
+    jobs.extend(bot_scenarios(bot_pairs))
 
     if self_pairs:
         counts = {}
@@ -163,7 +178,42 @@ def collect_rollouts(args, folder, model, history, iteration):
     return load_samples(bin_paths)
 
 
-def evaluate_candidate(args, folder, model, iteration):
+def collect_imitation(args, folder, mode, model, count, title, seed_offset):
+    """Collect demonstration or DAgger decisions with the bot ladder as opponents."""
+    jobs = bot_scenarios(count // 2)
+    board = args.board
+    if board:
+        board.open(title, [
+            (
+                f"job-{index}",
+                scenario.name,
+                f"{BOT_NAMES[scenario.difficulty]}，{'有道具' if scenario.items else '经典'}",
+                total,
+            )
+            for index, (scenario, total) in enumerate(jobs)
+        ])
+
+    def task(entry):
+        index, (scenario, total) = entry
+        dest = folder / scenario.name
+        on_progress = Tally(board, f"job-{index}", scenario.name) if board else None
+        rollout(
+            args, dest, scenario, mode, args.seed + seed_offset + index * 1_000,
+            total, model, goal=1, pairs=True, on_progress=on_progress,
+            on_retry=board.log if board else None,
+        )
+        return dest.with_suffix(".bin")
+
+    try:
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            paths = list(pool.map(task, enumerate(jobs)))
+    finally:
+        if board:
+            board.close()
+    return load_samples(paths)
+
+
+def evaluate_candidate(args, folder, model, iteration, title=None):
     scenarios = [
         Scenario("hard-classic", items=False, difficulty=2, seconds=TEST_SECONDS),
         Scenario("hard-items", items=True, difficulty=2, seconds=TEST_SECONDS),
@@ -175,7 +225,7 @@ def evaluate_candidate(args, folder, model, iteration):
         ])
     report = evaluate(
         args, folder, model, scenarios, SELECTION_PAIRS,
-        seed=5_000_000 + iteration * 100, goal=3, title=f"第 {iteration} 轮实测",
+        seed=5_000_000 + iteration * 100, goal=3, title=title or f"第 {iteration} 轮实测",
     )
     hard_wins = report["hard-classic"]["wins"] + report["hard-items"]["wins"]
     hard_total = report["hard-classic"]["matches"] + report["hard-items"]["matches"]
@@ -219,7 +269,9 @@ def train(args, parser):
             "learning_rate": LEARNING_RATE,
             "history_pool_size": MAX_HISTORY,
             "match_seconds": TEST_SECONDS,
-            "difficulty": 2,
+            "training_difficulties": list(BOT_LEVELS),
+            "selection_difficulty": 2,
+            "imitation_epochs": list(IMITATION_EPOCHS),
             "reward": {
                 "win": 1.0,
                 "loss": -1.0,
@@ -253,9 +305,29 @@ def train(args, parser):
             except RuntimeError as error:
                 parser.error(f"Checkpoint is incompatible with Driver: {error}")
             export(model, selected)
+            shutil.copyfile(args.init, work / "init.pt")
             history.append(selected)
         else:
-            export(model, selected)
+            demonstrations = collect_imitation(
+                args, work / "demonstrations", "demo", "", args.matches, "采集示范对局", 500_000,
+            )
+            imitate(model, demonstrations, IMITATION_EPOCHS[0], args.board)
+            warm = work / "warm.onnx"
+            export(model, warm)
+            corrections = collect_imitation(
+                args, work / "dagger", "dagger", warm, args.matches, "采集纠偏对局", 600_000,
+            )
+            imitate(
+                model,
+                tuple(torch.cat([demo, correction]) for demo, correction in zip(demonstrations, corrections)),
+                IMITATION_EPOCHS[1],
+                args.board,
+            )
+            export(model, warm)
+            selected = warm
+            history.append(warm)
+            torch.save(model.state_dict(), work / "warm.pt")
+            _, best_score = evaluate_candidate(args, work / "selection-warm", warm, 0, title="热身模型实测")
 
     for iteration in range(start, args.iterations + 1):
         started = monotonic()
@@ -278,7 +350,7 @@ def train(args, parser):
 
         if iteration % 2 == 0 or iteration == args.iterations:
             _, score = evaluate_candidate(args, folder / "eval", candidate, iteration)
-            if score > best_score:
+            if score >= best_score:
                 best_score = score
                 selected = candidate
                 print(f"  新最佳模型  score={best_score}", flush=True)
