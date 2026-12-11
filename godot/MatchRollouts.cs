@@ -16,7 +16,8 @@ public sealed record MatchJob(
     int Seconds,
     bool Items,
     bool Pair,
-    int MaxRounds
+    int MaxRounds,
+    float Temperature = 1f
 );
 
 public partial class MatchRollouts : Node
@@ -27,8 +28,6 @@ public partial class MatchRollouts : Node
     private const float PhysicsStep = 1f / 60f;
     private const int ThreatBounces = 3;
     private const float BounceGap = .02f;
-    // Rollout sampling temperature; argmax selection in evaluation is unaffected.
-    private const float SamplingTemperature = .35f;
 
     // Each entry is the traced polyline of one shell with cumulative arc length, so a position at
     // a given future time is known and can be compared against the hull at that same time.
@@ -66,6 +65,9 @@ public partial class MatchRollouts : Node
                 learner = new PolicyModel(File.ReadAllBytes(job.Model));
             if (job.Opponent != "")
                 opponent = new PolicyModel(File.ReadAllBytes(job.Opponent));
+            if ((job.Mode == "ppo" || job.Mode == "dagger") && job.Temperature <= 0f)
+                throw new InvalidOperationException(
+                    $"Sampling temperature must be positive, got {job.Temperature}.");
             if (job.Mode != "eval")
                 samples = new BinaryWriter(File.Create(job.Output + ".bin"));
             rules = GD.Load<MatchRules>("res://resources/MatchRules.tres");
@@ -129,7 +131,8 @@ public partial class MatchRollouts : Node
             drive = evadeDrive;
             turn = evadeTurn;
         }
-        bool fire = b[1] < .13f && b[2] < 1 && (b[34] > 0 || b[13] > 0 && b[10] > .99f);
+        bool burstAim = b[7] > .5f && b[13] > 0 && b[10] > .85f;
+        bool fire = b[1] < .13f && b[2] < 1 && (b[34] > 0 || burstAim || b[13] > 0 && b[10] > .99f);
         return ((drive + 1) * 3 + turn + 1) * 2 + (fire ? 1 : 0);
     }
 
@@ -262,11 +265,9 @@ public partial class MatchRollouts : Node
         int action = PolicyDriver.Greedy(logits);
         if (job.Mode == "ppo" || job.Mode == "dagger")
         {
-            // Sampling at temperature 1 turns the imitation policy into a random walk: on the same
-            // warm weights it wins 3/96 against the easy bot, against 38/96 for argmax. The scale
-            // below keeps exploration without destroying the rollout it is meant to improve.
-            float max = logits.Max() / SamplingTemperature;
-            var weights = logits.Select(x => System.Math.Exp(x / SamplingTemperature - max)).ToArray();
+            // job.Temperature is the distribution PPO scores. Argmax evaluation never enters here.
+            float max = logits.Max() / job.Temperature;
+            var weights = logits.Select(x => System.Math.Exp(x / job.Temperature - max)).ToArray();
             double draw = random.NextDouble() * weights.Sum();
             for (int i = 0; i < weights.Length; i++)
             {

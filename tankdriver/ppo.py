@@ -12,10 +12,6 @@ from tankdriver.experiment import PPO
 LEARNING_RATE = 1.8e-4
 CRITIC_WARMUP_RATE = 1e-3
 CRITIC_WARMUP_EPOCHS = 3
-# Must stay equal to MatchRollouts.SamplingTemperature. Both log-probability sites below use it, so
-# the PPO ratio describes the distribution that actually sampled the rollout. Export still writes
-# raw logits; greedy play only ranks them, so this scale does not change evaluation.
-SAMPLING_TEMPERATURE = 0.35
 
 
 def discounted_returns(reward, end):
@@ -58,14 +54,16 @@ def warmup_critic(model, data, epochs=CRITIC_WARMUP_EPOCHS):
         )
 
 
-def prepare_advantages(model, data):
+def prepare_advantages(model, data, temperature=1.0):
+    if temperature <= 0:
+        raise ValueError(f"PPO temperature must be positive, got {temperature}")
     x, action, reward, end = data
     if not len(x):
         raise RuntimeError("PPO rollout contains no decision frames")
     with torch.no_grad():
         features = torch.cat([model.features(part) for part in x.split(512)])
         value = model.value(features).squeeze(-1)
-        old = (model.logits(features) / SAMPLING_TEMPERATURE).log_softmax(-1).gather(
+        old = (model.logits(features) / temperature).log_softmax(-1).gather(
             1, action.long()[:, None],
         ).ravel()
         advantages = np.zeros(len(x), np.float32)
@@ -85,9 +83,9 @@ def prepare_advantages(model, data):
     return {"x": x, "action": action.long(), "old": old, "advantage": advantage, "returns": returns}
 
 
-def ppo(model, optimizer, data, board=None, entropy_weight=PPO.entropy_start):
+def ppo(model, optimizer, data, board=None, entropy_weight=PPO.entropy_start, temperature=1.0):
     started = monotonic()
-    group = prepare_advantages(model, data)
+    group = prepare_advantages(model, data, temperature)
     total_frames = len(group["x"])
     steps = max(4, math.ceil(total_frames / PPO.batch_size))
     planned_updates = PPO.epochs * steps
@@ -117,7 +115,7 @@ def ppo(model, optimizer, data, board=None, entropy_weight=PPO.entropy_start):
 
                 features = model.features(x)
                 distribution = torch.distributions.Categorical(
-                    logits=model.logits(features) / SAMPLING_TEMPERATURE,
+                    logits=model.logits(features) / temperature,
                 )
                 log_prob = distribution.log_prob(action)
                 entropy = distribution.entropy().mean()
@@ -160,7 +158,7 @@ def ppo(model, optimizer, data, board=None, entropy_weight=PPO.entropy_start):
     print(
         f"策略更新完成，共 {actual_updates} 批次，平均损失 {total_loss / max(1, actual_updates):.4f}，"
         f"mean_entropy {total_entropy / max(1, actual_updates):.4f}，KL早停 {'是' if kl_early_stop else '否'}，"
-        f"entropy_weight {entropy_weight:.4f}，耗时 {elapsed:.1f} 秒",
+        f"temperature {temperature:.2f}，entropy_weight {entropy_weight:.4f}，耗时 {elapsed:.1f} 秒",
         flush=True,
     )
     return {
@@ -168,6 +166,7 @@ def ppo(model, optimizer, data, board=None, entropy_weight=PPO.entropy_start):
         "optimizer_updates": actual_updates,
         "update_decisions": actual_updates * PPO.batch_size,
         "mean_entropy": total_entropy / max(1, actual_updates),
+        "temperature": temperature,
         "kl_early_stop": kl_early_stop,
         "duration_sec": round(elapsed, 2),
     }

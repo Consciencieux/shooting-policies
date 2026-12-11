@@ -72,8 +72,10 @@ def completed_rollout(output, samples, mode, job):
 
 def rollout(
     args, dest, scenario, mode, seed, count, model,
-    goal=1, pairs=True, max_rounds=None, on_progress=None, on_retry=None,
+    goal=1, pairs=True, max_rounds=None, temperature=1.0, on_progress=None, on_retry=None,
 ):
+    if temperature <= 0:
+        raise ValueError(f"Sampling temperature must be positive, got {temperature}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     job = dict(
         Output=str(dest),
@@ -88,6 +90,7 @@ def rollout(
         Items=scenario.items,
         Pair=pairs,
         MaxRounds=max_rounds if max_rounds is not None else (1 if goal == 1 else TEST_MAX_ROUNDS),
+        Temperature=temperature,
     )
     config = dest.with_suffix(".job")
     config.write_text(json.dumps(job), encoding="utf-8")

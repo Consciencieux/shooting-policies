@@ -23,11 +23,13 @@ from tankdriver.policy import Driver, RECORD, export
 from tankdriver.imitation import IMITATION_EPOCHS, imitate
 from tankdriver.progress import Progress, Tally, configure_terminal
 from tankdriver.ppo import (
-    CRITIC_WARMUP_EPOCHS, CRITIC_WARMUP_RATE, LEARNING_RATE, SAMPLING_TEMPERATURE, ppo,
-    warmup_critic,
+    CRITIC_WARMUP_EPOCHS, CRITIC_WARMUP_RATE, LEARNING_RATE, ppo, warmup_critic,
 )
 
 
+TEMPERATURE_START = 0.60
+TEMPERATURE_END = 0.35
+DAGGER_TEMPERATURE = 0.55
 MAX_HISTORY = 6
 SELECTION_PAIRS = 8
 BOT_LEVELS = (0, 1, 2)
@@ -146,7 +148,12 @@ def build_jobs(matches, history, archive, iteration):
     return jobs
 
 
-def collect_rollouts(args, folder, model, history, iteration):
+def rollout_temperature(iteration, iterations):
+    progress = (iteration - 1) / max(1, iterations - 1)
+    return TEMPERATURE_START + (TEMPERATURE_END - TEMPERATURE_START) * progress
+
+
+def collect_rollouts(args, folder, model, history, iteration, temperature):
     assignments = build_jobs(args.matches, history, args.archive, iteration)
     jobs = [(scenario, count, index) for index, (scenario, count) in enumerate(assignments)]
     board = args.board
@@ -167,7 +174,7 @@ def collect_rollouts(args, folder, model, history, iteration):
         on_progress = Tally(board, f"job-{index}", scenario.name) if board else None
         rollout(
             args, dest, scenario, "ppo", args.seed + iteration * 10_000 + index * 1_000,
-            count, model, goal=1, pairs=True, on_progress=on_progress,
+            count, model, goal=1, pairs=True, temperature=temperature, on_progress=on_progress,
             on_retry=board.log if board else None,
         )
         return dest.with_suffix(".bin")
@@ -181,7 +188,7 @@ def collect_rollouts(args, folder, model, history, iteration):
     return load_samples(bin_paths)
 
 
-def collect_imitation(args, folder, mode, model, count, title, seed_offset):
+def collect_imitation(args, folder, mode, model, count, title, seed_offset, temperature=1.0):
     """Collect demonstration or DAgger decisions with the bot ladder as opponents."""
     jobs = bot_scenarios(count // 2)
     board = args.board
@@ -202,7 +209,7 @@ def collect_imitation(args, folder, mode, model, count, title, seed_offset):
         on_progress = Tally(board, f"job-{index}", scenario.name) if board else None
         rollout(
             args, dest, scenario, mode, args.seed + seed_offset + index * 1_000,
-            total, model, goal=1, pairs=True, on_progress=on_progress,
+            total, model, goal=1, pairs=True, temperature=temperature, on_progress=on_progress,
             on_retry=board.log if board else None,
         )
         return dest.with_suffix(".bin")
@@ -272,7 +279,9 @@ def train(args, parser):
             "learning_rate": LEARNING_RATE,
             "critic_warmup_epochs": CRITIC_WARMUP_EPOCHS,
             "critic_warmup_rate": CRITIC_WARMUP_RATE,
-            "sampling_temperature": SAMPLING_TEMPERATURE,
+            "temperature_start": TEMPERATURE_START,
+            "temperature_end": TEMPERATURE_END,
+            "dagger_temperature": DAGGER_TEMPERATURE,
             "history_pool_size": MAX_HISTORY,
             "match_seconds": TEST_SECONDS,
             "training_difficulties": list(BOT_LEVELS),
@@ -320,6 +329,7 @@ def train(args, parser):
             export(model, warm)
             corrections = collect_imitation(
                 args, work / "dagger", "dagger", warm, args.matches, "采集纠偏对局", 600_000,
+                temperature=DAGGER_TEMPERATURE,
             )
             imitate(
                 model,
@@ -341,12 +351,18 @@ def train(args, parser):
         rollout_policy = folder / "policy.onnx"
         export(model, rollout_policy)
 
-        data = collect_rollouts(args, folder / "rollouts", rollout_policy, history, iteration)
-        progress = 0.0 if args.iterations <= 1 else (iteration - 1) / (args.iterations - 1)
+        temperature = rollout_temperature(iteration, args.iterations)
+        data = collect_rollouts(
+            args, folder / "rollouts", rollout_policy, history, iteration, temperature,
+        )
+        progress = (iteration - 1) / max(1, args.iterations - 1)
         entropy_weight = PPO.entropy_start + (PPO.entropy_end - PPO.entropy_start) * progress
         if iteration == 1:
             warmup_critic(model, data)
-        ppo_metrics = ppo(model, optimizer, data, args.board, entropy_weight=entropy_weight)
+        ppo_metrics = ppo(
+            model, optimizer, data, args.board,
+            entropy_weight=entropy_weight, temperature=temperature,
+        )
         record_ppo(folder, ppo_metrics, args.matches)
 
         candidate = folder / "driver.onnx"

@@ -27,7 +27,7 @@ class Driver(nn.Module):
             nn.ReLU(),
         )
         self.body = nn.Sequential(
-            nn.Linear(40 + 30 + 14 + 48 + 24, 192),
+            nn.Linear(40 + 8 + 30 + 14 + 48 + 24, 192),
             nn.LayerNorm(192),
             nn.SiLU(),
             nn.Linear(192, 128),
@@ -57,9 +57,13 @@ class Driver(nn.Module):
         encoded = self.shell(shells[..., :5]) * shell_mask
         peak = encoded.amax(dim=1)
         mean = encoded.sum(dim=1) / shell_mask.sum(dim=1).clamp_min(1.0)
+        angles = board[:, [10, 11, 14, 15, 18, 19, 22, 23]]
+        detail = torch.stack((1.0 - angles[:, 0::2], angles[:, 1::2]), dim=2).flatten(1)
+        detail = (detail * 12.0).clamp(-2.0, 2.0)
         return self.body(torch.cat(
             (
                 board[:, :40],
+                detail,
                 board[:, 40:70].reshape(batch, 30),
                 board[:, 190:204],
                 maze,
