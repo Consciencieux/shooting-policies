@@ -1,0 +1,8 @@
+{
+    "files.exclude": {
+        "runs/**/*.{csproj,sln,slnx,slnf}": true
+    },
+    "files.watcherExclude": {
+        "**/runs/**/*.{csproj,sln,slnx,slnf}": true
+    }
+}

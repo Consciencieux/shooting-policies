@@ -1,4 +1,4 @@
-"""Tank Trouble · 训练与对照评估"""
+"""Tank Trouble 车手训练与对照评估"""
 import argparse
 from datetime import datetime
 import json
@@ -115,7 +115,7 @@ def menu():
         argv = [["train", "--quick"], ["train"], ["eval"], ["compare"]][int(key)-1]
         if key in ("3", "4"):
             choices = models()[:15]
-            say("\n  最近的模型 · 可直接粘贴文件路径")
+            say("\n  请选择模型编号，或直接粘贴文件路径")
             for i, path in enumerate(choices, 1):
                 say(f"  {i:2}   {path.relative_to(ROOT)}")
             argv.append(choose_model("待测模型", choices))
@@ -132,7 +132,7 @@ def menu():
         pairs, workers, seed = (1 if key == "1" else 48), 4, 181_000_000
         while True:
             count = pairs * (8 if key == "4" else 4)
-            say(f"\n  经典和道具各 {pairs} 张图，交换座位，共评估 {count} 场 · {workers} 个并行进程")
+            say(f"\n  经典和道具各 {pairs} 张图，交换座位，共评估 {count} 场，使用 {workers} 个并行进程")
             command = argv + ["--pairs", str(pairs), "--workers", str(workers)]
             if seed != 181_000_000:
                 command.extend(["--seed", str(seed)])
@@ -141,7 +141,7 @@ def menu():
             preview = subprocess.list2cmdline(short) if os.name == "nt" else shlex.join(short)
             launcher = r".\train.cmd" if os.name == "nt" else "./train.sh"
             say(f"  下次可直接运行  {launcher} {preview}")
-            action = ask("回车开始  ·  m 修改设置  ·  b 返回  ·  q 退出").lower()
+            action = ask("[回车] 开始    [m] 修改设置    [b] 返回    [q] 退出").lower()
             if not action:
                 return command
             if action == "b":
@@ -231,7 +231,7 @@ def main():
         print(json.dumps(paths) if args.json else "\n".join(paths) or "暂无模型，用 python train.py train 开始训练")
         return
     say(f"输出目录  {args.run}")
-    say(f"评估种子  {args.seed+500000}–{args.seed+499999+args.pairs}  ·  每个模型 {args.pairs*4} 场")
+    say(f"评估种子  {args.seed+500000}–{args.seed+499999+args.pairs}，每个模型 {args.pairs*4} 场")
     from runner import run
     result = run(args)
     if args.json:

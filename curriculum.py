@@ -151,7 +151,7 @@ def burst_comparisons(args, folder):
         report[scenario.name]={choice: {"better": betters[i], **stats(trial_run[0])}
                                for i,(choice,trial_run) in enumerate(zip(choices,(a,b)))}
     (folder/"summary.json").write_text(json.dumps(report,indent=2))
-    print(f"  散射对照 · {len(opening_samples)} 组有效样本", file=sys.stderr, flush=True)
+    print(f"  散射对照保留了 {len(opening_samples)} 组样本", file=sys.stderr, flush=True)
     return tensors(opening_samples) if opening_samples else None
 
 

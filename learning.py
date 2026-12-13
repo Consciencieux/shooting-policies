@@ -25,7 +25,7 @@ def imitate(model, data, epochs):
             loss.backward()
             optimizer.step()
         if (epoch+1) % 4 == 0 or epoch+1 == epochs:
-            print(f"  模仿 {epoch+1}/{epochs} · {len(board)} 条样本 · 损失 {loss.item():.3f}", file=sys.stderr, flush=True)
+            print(f"  模仿第 {epoch+1}/{epochs} 轮，{len(board)} 条样本，损失 {loss.item():.3f}", file=sys.stderr, flush=True)
 
 
 def ppo(model, optimizer, data, target_kl=None):

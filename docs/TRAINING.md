@@ -1,57 +1,70 @@
 # 训练指南
 
-[返回首页](../README.md) · [训练机制](MECHANISM.md) · [评估与发布](RELEASE.md)
+## 指定游戏和引擎
 
-## 找到游戏与引擎
+准备好[运行环境](../README.md)后，先检查两个路径。游戏目录里应当能直接看到 `TankGame.csproj`。Godot 路径要指向 .NET 版的可执行文件。
 
-先按[首页](../README.md)准备环境。默认查找训练仓库同级的 `Tank-Trouble`，其次查找训练仓库上两级目录下的 `Development/Tank-Trouble`。启动器可通过系统路径找到 `godot`，也会尝试常见的 Windows 和 macOS 安装位置。
+训练器先找与本仓库同级的 `Tank-Trouble`，再从本仓库的上两级目录查找 `Development/Tank-Trouble`。它会在系统路径中查找 `godot`，也会检查 Windows 和 macOS 的常见安装位置。
 
-找不到时可传 `--game` 和 `--godot`，也可以在当前 PowerShell 会话中设置环境变量。下面的路径请换成本机实际位置。
+如果程序找不到游戏或引擎，可以用 `--game` 或 `--godot` 单独指定。也可以在 PowerShell 中设置环境变量，供本次会话里的多次运行共用。请把示例路径换成本机路径。
 
 ```powershell
 $env:GAME = 'D:\Documents\Development\Tank-Trouble'
 $env:GODOT = 'D:\Tools\Godot\Godot_mono_console.exe'
-.\train.cmd --help
+.\train.cmd train --quick
 ```
 
-`GAME` 指向含 `TankGame.csproj` 的目录。`--help` 只显示用法，运行快速检查才能验证构建、导入、采样和推理。
+## 菜单和命令
 
-## 用菜单或脚本运行
+运行 `.\train.cmd` 打开菜单。Windows 终端支持方向键或数字选择，普通文本终端输入编号。选择模型时，可以输入列表编号，也可以粘贴 ONNX 路径。
 
-不带参数进入菜单。Windows 交互终端可用方向键或数字选择，普通文本终端输入编号。模型可以按编号选择，也可粘贴文件路径。开始前会显示评估总场数和可复制的命令。按 `m` 改地图数、并行进程和种子，按 `b` 返回，按 `q` 退出。
+确认页会显示预计评估场数和下次可直接使用的命令。按回车开始，按 `m` 修改地图数、并行进程数或种子，按 `b` 返回菜单，按 `q` 退出。
 
-| 任务 | 命令 | 用途 |
-| --- | --- | --- |
-| 快速检查 | `.\train.cmd train --quick` | 小预算跑通全部阶段 |
-| 从零训练 | `.\train.cmd train` | 生成新模型，不需要旧权重 |
-| 列出模型 | `.\train.cmd list` | 查找本地正式版、训练产物和实验试玩文件 |
-| 评估与对照 | `eval`、`compare` | [如何选择对手与解读胜率](RELEASE.md) |
-
-无参数且任一标准流被重定向时只显示帮助。自动化脚本请显式指定任务，可加 `--no-input`。`--json` 将机器可读结果写入标准输出，进度和错误写入标准错误。旧命令 `--quick` 和 `--eval-only 文件` 仍可用。
-
-## 常用参数
-
-| 参数 | 默认行为 |
+| 任务 | PowerShell 命令 |
 | --- | --- |
-| `--run 路径` | 使用 `runs/YYYYMMDD-HHMMSS/`。指定目录须尚不存在，且位于游戏目录之外 |
-| `-j N` 或 `--workers N` | 最多并行运行 4 个 Godot 采样或评估进程 |
-| `--timeout 秒` | 单批游戏进程超时为 3600 秒 |
-| `--seed N` | 基础种子为 181000000。[评估种子](RELEASE.md)另有固定偏移 |
-| `--pairs N` | 每种模式评估 48 张地图，快速检查默认 1 张 |
-| `--opponent 文件` | 默认评估对手为困难电脑。指定 ONNX 只影响评估 |
-| `--target-kl 数值` | 默认关闭。开启会改变 [PPO 更新](MECHANISM.md) |
+| 检查构建、采样、导出和评估 | `.\train.cmd train --quick` |
+| 从零训练并评估最终模型 | `.\train.cmd train` |
+| 找到已有模型的路径 | `.\train.cmd list` |
+| 评估一个模型或对照两个模型 | [`eval` 和 `compare` 的用法](RELEASE.md) |
+| 查看命令帮助 | `.\train.cmd --help` |
 
-## 输出与排错
+脚本里直接写出任务名即可跳过菜单。无参数启动时，如果输入、输出或错误流有一项被重定向，程序只显示帮助。旧脚本里的 `--quick` 和 `--eval-only 文件` 仍可用。
 
-训练器在临时副本中构建游戏、导入资源，结束时移除副本。每次运行独立保存结果。当前入口不支持断点恢复。已有最终模型时，可用 `eval` 单独补测。
+下面的命令把模型路径读入 PowerShell 变量。`--no-input` 禁用交互，`--json` 让标准输出只包含 JSON。进度和报错仍写到标准错误流。
 
-| 文件 | 用途 |
+```powershell
+$models = .\train.cmd list --no-input --json | ConvertFrom-Json
+```
+
+## 运行参数
+
+| 参数 | 作用与默认值 |
 | --- | --- |
-| `config.json` | 参数、Python 和 PyTorch 版本、可获取的训练及游戏提交号 |
-| `build.log`、`import.log` | 构建或资源导入失败时先查对应日志 |
-| `driver.onnx`、`driver.pt` | 训练目录根部是部署模型和 PyTorch 状态。阶段目录里的采样模型可能使用不同评分 |
-| `ppo.json` | 对应阶段每轮策略更新的诊断指标 |
-| `summary.json`、`evaluation/` | 最终结果、模型摘要和逐批比赛记录 |
-| `.job`、`.log`、`.engine.log`、`.exit` | 每批任务参数、进程输出、引擎日志和退出码 |
+| `--run 路径` | 默认新建 `runs/YYYYMMDD-HHMMSS/`。自选目录必须位于游戏目录之外，且尚未创建 |
+| `-j N` 或 `--workers N` | 最多同时运行 N 个 Godot 进程，默认 4 |
+| `--timeout 秒` | 单批游戏进程的时限，默认 3600 秒 |
+| `--seed N` | 基础种子，默认 181000000。计算[评估种子](RELEASE.md)时还要加上固定偏移 |
+| `--pairs N` | 每种模式使用的评估地图数，默认 48，快速检查默认 1 |
+| `--opponent 文件` | 用指定 ONNX 替换评估时的困难电脑，训练陪练保持不变 |
+| `--target-kl 数值` | 允许提前结束当前批次的 [PPO 更新](MECHANISM.md)，默认关闭 |
 
-Windows 下若出现 `0xC000001D` 或 `0xC0000005`，程序会核对场数、种子、座位、比分及适用的采样记录。通过时发出警告并保留数据。其他异常退出或记录不完整会中止运行。正式复测时请保留异常现场，另行重放核对。
+## 查找模型和记录
+
+训练和评估各自在系统临时目录下创建一个 `shooting-policies-*` 文件夹。程序在那里构建游戏、导入资源，退出时清理副本。终端开头打印的输出目录会保留，供复测和排错。
+
+| 要查的内容 | 输出目录中的位置 |
+| --- | --- |
+| 最终模型和 PyTorch 状态 | 完整训练目录根部的 `driver.onnx` 和 `driver.pt` |
+| 参数、Python 与 PyTorch 版本、可读取的两个仓库提交号 | `config.json` |
+| 训练中每轮策略的变化 | 各在线训练阶段的 `ppo.json` |
+| 两种模式的胜负平、模型摘要和逐场记录 | `summary.json` 和 `evaluation/` |
+| 构建和资源导入过程 | `build.log` 和 `import.log` |
+| 某批任务的参数、进程输出、引擎日志和退出码 | 文件名相同的 `.job`、`.log`、`.engine.log`、`.exit` |
+
+## 运行中断或编辑器报错
+
+训练中断后，当前入口无法从某个阶段续跑。如果最终模型已经导出，只有评估没完成，可以用 [`eval`](RELEASE.md) 在新目录里补测。
+
+Windows 上偶尔会出现 Godot 已写完比分、退出码却为 `0xC000001D` 或 `0xC0000005` 的情况。训练器会核对场数、种子、座位和比分。采样任务还会检查二进制记录长度和终止标记。通过检查的结果会保留，并附带警告。其他异常退出或数据不完整会中止运行。正式复测时，保留原始日志，按相同参数重跑异常批次并逐场核对。
+
+如果 VS Code 报 `MSB3202`，先看缺失文件的路径。早期版本把游戏副本放在 `runs/` 下，编辑器可能还在尝试加载已经清理的项目。[工作区设置](../.vscode/settings.json) 已排除这里的 C# 工程和解决方案文件。若旧项目仍在编辑器中，等终端任务结束后再执行 `Developer: Reload Window`。

@@ -25,8 +25,8 @@ def progress(message):
 def update(args, folder, model, optimizer, data):
     metrics = ppo(model, optimizer, data, args.target_kl)
     (folder/"ppo.json").write_text(json.dumps(metrics, indent=2))
-    progress(f"  {folder.name} · {len(data[0])} 次决策 · {len(metrics)} 轮更新 · "
-             f"KL {metrics[-1]['kl']:.5f} · 熵 {metrics[-1]['entropy']:.3f}")
+    progress(f"  {folder.name}  {len(data[0])} 次决策，更新 {len(metrics)} 轮，"
+             f"KL {metrics[-1]['kl']:.5f}，熵 {metrics[-1]['entropy']:.3f}")
 
 
 def train(args):
@@ -130,14 +130,14 @@ def run(args):
     (args.run/"config.json").write_text(json.dumps(config, default=str, indent=2))
     torch.set_num_threads(2)
     torch.manual_seed(args.seed)
-    with tempfile.TemporaryDirectory(dir=args.run) as tmp:
+    with tempfile.TemporaryDirectory(prefix="shooting-policies-") as tmp:
         args.staged = Path(tmp)/"game"
-        progress("准备游戏副本 · 构建并导入资源")
+        progress("正在构建游戏副本并导入资源")
         prepare_game(args.godot, args.game, args.staged, args.run, training=args.task == "train")
         candidates = args.models or [train(args)]
         results = {}
         for label, model in zip(("待测", "参照"), candidates):
-            progress(f"评估 {model.name}  ·  对手 {args.opponent or '困难电脑'}")
+            progress(f"评估 {model.name}，对手为 {args.opponent or '困难电脑'}")
             folder = args.run/"evaluation"
             if len(candidates) > 1:
                 folder /= "candidate" if label == "待测" else "baseline"

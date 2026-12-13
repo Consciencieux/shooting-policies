@@ -1,36 +1,42 @@
 # 贡献指南
 
-[项目首页与环境准备](README.md) · [仓库约定](AGENTS.md)
+从 `main` 建立短期分支。按[首页](README.md)准备环境，阅读[仓库约定](AGENTS.md)，再根据要改的行为选择入口。
 
-## 从哪里改起
+## 代码位置
 
-| 修改内容 | 入口 | 对应文档 |
-| --- | --- | --- |
-| 菜单、参数、脚本入口 | [train.py](train.py)、[train.cmd](train.cmd)、[train.sh](train.sh) | [训练指南](docs/TRAINING.md) |
-| 训练顺序、预算、评估与结果 | [runner.py](runner.py) | [训练机制](docs/MECHANISM.md)、[评估与发布](docs/RELEASE.md) |
-| 游戏副本、采样和示范 | [curriculum.py](curriculum.py)、[godot/](godot/) | [训练机制](docs/MECHANISM.md) |
-| 模仿、PPO、神经网络 | [learning.py](learning.py)、[tactics.py](tactics.py) | [训练机制](docs/MECHANISM.md) |
-| 训练与部署评分 | [bank_shots.py](bank_shots.py)、[self_return.py](self_return.py) | [训练机制](docs/MECHANISM.md) |
-| 二进制样本与模型导出 | [policy.py](policy.py) | [ONNX 合约](docs/ONNX_CONTRACT.md) |
+| 要改的行为 | 主要文件 |
+| --- | --- |
+| 启动脚本、菜单和命令参数 | [train.cmd](train.cmd)、[train.sh](train.sh)、[train.py](train.py) |
+| 训练阶段的先后顺序、比赛调度和结果汇总 | [runner.py](runner.py) |
+| 构建临时副本、安排采样场景、读取样本 | [curriculum.py](curriculum.py) |
+| 游戏里的规则示范和对局记录 | [Coach.cs](godot/Coach.cs)、[CurriculumRollouts.cs](godot/CurriculumRollouts.cs) |
+| 网络结构、模仿学习和 PPO | [tactics.py](tactics.py)、[learning.py](learning.py) |
+| 守点训练和最终模型的动作评分 | [bank_shots.py](bank_shots.py)、[self_return.py](self_return.py) |
+| 二进制样本格式、ONNX 导出与校验 | [policy.py](policy.py) |
 
-## 检查改动
+## 验证改动
 
-在仓库根目录按修改范围选择检查。以下命令使用 PowerShell 与 uv。
+在仓库根目录用 PowerShell 检查 Python 语法、命令帮助和模型列表。最后一条命令把标准输出交给 JSON 解析器，能发现混入结果的进度文本。
 
 ```powershell
 uv run --locked python -m py_compile train.py runner.py curriculum.py learning.py tactics.py bank_shots.py self_return.py policy.py
 .\train.cmd --help
 .\train.cmd list --json | ConvertFrom-Json
+```
+
+根据改动范围选择检查项目。
+
+- 改菜单时，在终端选择任务、修改设置、返回上一级，再取消运行。确认取消后没有启动训练。
+- 改采样或训练时，跑一次[快速检查](README.md)。从[运行目录](docs/TRAINING.md)核对游戏构建、资源导入、各阶段采样、模型导出和评估结果。
+- 改推理时，给 PyTorch 和 ONNX 加载相同权重，逐条输入同一批真实观测。比较全部动作分数和最终选择。若选择不同，记录前两名的分数差，便于判断是否接近并列。
+- 改评估时，做一次[同图对照](docs/RELEASE.md)，检查双方的地图、座位和对手是否一致，再用逐场结果核对汇总。
+- 只改文档时，检查相对链接和命令参数。示例中的模型路径用本机文件替换后再运行。
+
+## 提交与评审
+
+```powershell
 git diff --check
 git status --short
 ```
 
-- 改菜单时，在终端实际走一遍任务选择、修改设置、返回和取消。再用重定向检查标准输出是否适合脚本读取。
-- 改训练或采样时，运行[快速检查](README.md)，核对游戏副本的构建、导入、采样、导出和评估日志。
-- 改推理时，使用相同权重和真实观测比较 PyTorch 与 ONNX 的分数及最高分动作，记录近似并列导致的差异。
-- 改评估时，核对[同图对照](docs/RELEASE.md)中双方种子、座位和对手，确认结果可由原始比赛记录重算。
-- 只改文档时，核对相对链接、命令参数和示例路径。使用示例模型名的命令只检查语法，运行时换成本机已有模型。
-
-## 提交与评审
-
-从 `main` 建立短期分支。提交说明写清解决的问题，PR 说明验证范围和未测项。涉及训练效果的改动请区分快速检查和完整对照，附可复现的配置及结果摘要。
+提交说明写清解决的问题。PR 中写明做过哪些检查、还有哪些情况没测。若改动会影响车手表现，附上运行参数和结果摘要，并注明数据来自快速检查还是完整训练后的复测。
