@@ -1,106 +1,54 @@
-# Tank Trouble 神经网络车手
+# Tank Trouble 车手训练
 
-训练得到的车手写在 `models/<完成时间>/driver.onnx`。在 Tank Trouble 开局页把一个位置设为「电脑」，难度选「AI」，再点「导入 ONNX」选择该文件，即可与它对局。
+用一套 `TacticalDriver` 从零训练离线游戏车手。经典和道具模式共用权重。最终 ONNX 包含完整动作评分，输入 `board[1,699]`，输出 `actions[1,18]`，合约为 `tank-trouble.board699.actions18`。游戏只接收油门、转向和发射动作。
 
-## 躲弹、反蹲守和道具选择
+## 运行
 
-用 `--curriculum` 跑两阶段训练。脚本会在临时副本中编译同一套 Godot 和 .NET 11 游戏规则。这个模式使用命令行参数。
+需要 Python 3.12、Godot 4.7.2 .NET、.NET SDK 11 和配套 Tank-Trouble 源码。建议安装 uv，启动脚本用 `uv run --locked` 读取锁定的依赖。找不到 uv 时脚本使用本地虚拟环境和 requirements.txt。
 
-```sh
-./train.sh --curriculum --run runs/guard-and-items --matches 140 --pairs 24
+在训练仓库根目录运行。Windows PowerShell 示例：
+
+```powershell
+.\train.cmd --quick --workers 2
+.\train.cmd
 ```
 
-Windows 上将 `./train.sh` 换成 `train.cmd`。通过 `--game` 和 `--godot` 可指定游戏源码位置和 Godot .NET 编辑器。
+第一条用小样本贯通所有阶段，仅用于检查环境。第二条独立启动完整训练。macOS 或 Linux 用 `./train.sh`，参数相同。也可以在已安装依赖的环境里执行 `python train.py --help`。
 
-1. 关闭道具。先做来弹练习和对抗示范，再在车手实际遇到的局面里补标动作。PPO 对手混合原地守点、近距离会倒车的守点变体、困难电脑、示范车手和历史模型。
-2. 从选中的对战车手继续训练。开启道具，并加散射拾取与散射开火两种专项。用相同种子和座位对照「捡／绕开」和「马上打／调整后再打」，把结果更好的开局动作纳入示范。护盾和加速按位置、火线和当前效果决定是否拾取。激光不作路线目标，有护盾或加速时可把它视为会覆盖当前效果的障碍。
-3. 把两阶段车手封装为一份 ONNX。附近有护盾、加速或散射，或车手已持有这些道具时，使用道具阶段的策略。其他局面由第一阶段车手处理。用独立种子交换座位测试，记录守点胜负、来弹练习存活、按类型拾取和使用次数、散射命中及侧弹自伤。回合胜、负、平的 PPO 奖励是 +1、−1、0。拾取和发射数量只进入统计。
+脚本查找同级的 Tank-Trouble，或同一 Documents 下 Development 里的 Tank-Trouble。找不到游戏或引擎时，用 `--game` 指定含 TankGame.csproj 的目录，用 `--godot` 指定 .NET 版可执行文件。也可设置环境变量 GAME 和 GODOT。
 
-`--combat-rounds` 和 `--item-rounds` 分别设置两阶段的 PPO 轮数。已有第一阶段候选时，可用 `--resume-combat` 指向它的 `driver.onnx`，并在同目录放好对应的 `driver.pt`。`--baseline` 接受旧 ONNX，按相同种子复测。发布位置记录在运行目录的 `published`，导入游戏使用对应 `models/` 子目录里的 `driver.onnx`。
+每次运行在 `runs/YYYYMMDD-HHMMSS/` 新建目录。可用 `--run` 指定一个尚不存在的目录。训练器在临时游戏副本中构建、导入和采样，结束时移除副本。原游戏仓库保持不变。
 
-## 继续练固定守点对手
+## 训练流程
 
-从已发布车手的 `driver.pt` 继续训练。专项对手原地转向，有直射机会时才开火。车手用当前可见的墙和坦克估算反弹弹路，神经策略和弹路评分合在同一个 ONNX 中。模型每个物理决策仍然只选择前进、后退、转向和发射。
+| 阶段 | 默认预算 | 训练内容 |
+| --- | --- | --- |
+| 常规 | 每场景 120 场 | 规则示范 24 轮，混合纠偏 16 轮，在线 PPO 两轮 |
+| 道具 | 每场景 140 场 | 道具示范、纠偏、隔条保留的常规样本和散射配对结果，模仿 14 轮，在线 PPO 一轮 |
+| 守点 | 每轮 4 组，每组 100 场 | 单网络加 BankShots 评分，强度 1.7，用该策略重新采样并更新两轮 |
+| 导出 | 一份可部署模型 | 使用同一网络加 ReturnDriver 完整评分，强度 1.7，自返弹规避强度 9 |
+| 评估 | 每模式 48 对种子 | 游戏原生 Rollouts，经典和道具各换边测试，先到 5 分，每场最多 40 回合 |
 
-```sh
-uv run --locked python guard_finetune.py --weights models/原模型目录/driver.pt --run runs/guard-tuning --rounds 4
+每个阶段直接继承上一阶段的神经参数。固定使用道具 PPO 第一轮和守点第二轮的结果。无需预先下载模型、手动接力或选择候选。自返弹规避只参与部署评分。训练重新生成示范与纠偏样本，历史实验目录不参与运行。
+
+`--quick` 将每组采样减到 2 场，每次模仿减到 1 轮，每模式评估 1 对种子。它保留全部 PPO 更新阶段。用 `--workers` 设置并行进程上限，默认 4。用 `--seed` 设置起始种子，默认 181000000。评估从起始种子加 500000 开始。不同平台或不同游戏版本可能出现比分差异。
+
+## 导出与复测
+
+将运行目录根部的 **driver.onnx** 导入游戏。该目录的 driver.pt 保存完整 PyTorch 状态，config.json 记录参数，summary.json 记录两个模式的胜负平与 ONNX 摘要。阶段目录含采样模型、二进制样本、任务和日志。中间模型的评分配置与最终导出可能不同。
+
+已有 ONNX 可直接复测，默认对手为困难规则电脑。通过 `--opponent` 指定另一份 ONNX，仅影响评估。以下路径需换成实际文件：
+
+```powershell
+.\train.cmd --eval-only runs/example/driver.onnx --pairs 8
+.\train.cmd --eval-only runs/example/driver.onnx --opponent models/opponent.onnx --pairs 8
 ```
 
-候选从 `runs/guard-tuning/selection.json` 查找。使用未参与采样或选模的种子运行正式复测，两个模式都过半时才发布。
+`--pairs` 指每种模式的种子数。两个座位各打一场。逐批结果在 evaluation 目录。构建和导入失败时查看 build.log、import.log。每批的 .exit 保存 Godot 退出码。遇到已知 Windows 异常退出码 0xC000001D 或 0xC0000005 时，程序会核对场数、种子、座位、比分以及采样记录完整性，校验通过后告警并保留结果。其他异常或数据不完整时运行中止。
 
-```sh
-uv run --locked python guard_finetune.py --finalize runs/guard-tuning/候选目录/driver.onnx --run runs/guard-final --test-seed 13100000 --test-pairs 32
-```
+## 代码位置
 
-`--previous-onnx` 可以让旧车手在相同地图和出生位上对照复测。Godot 采样如果在退出时发生原生异常，训练器会核对比分、出生位和样本记录。完整批次可以继续用，缺少数据的批次自动重跑。
-
-## 续训躲自己的反弹弹
-
-先用含炮口碰撞修复的 Tank Trouble 源码。训练在真实 Godot 迷宫里混合守点对局和自己的回弹练习。车手预测接下来 0.8 秒里已有炮弹与九种驾驶动作的交会，PPO 会对自己的反弹弹造成的淘汰额外扣分。练习同时覆盖不同初始车身朝向。
-
-```sh
-uv run --locked python return_finetune.py --weights models/旧车手/driver.pt --previous models/旧车手/driver.onnx --run runs/return-training
-```
-
-读取运行目录中 `selection.json` 的候选路径，然后用未参与训练和选模的地图种子复测。开关道具分别在每个种子交换出生位。旧模型在同一份已修复的游戏上跑作对照，报告单独列出出膛命中、反弹自伤和因反弹被淘汰的次数。
-
-```sh
-uv run --locked python return_finetune.py --finalize runs/return-training/候选目录/driver.onnx --previous models/旧车手/driver.onnx --run runs/return-final --test-seed 15200000 --test-pairs 32
-```
-
-当两种模式都过半、出膛自伤为零且反弹自伤次数低于旧模型时，脚本才把候选发布到 `models/`。
-
-## 训练
-
-准备好 Tank Trouble 源码、.NET 11 SDK 和 Godot 4.7.2 .NET 编辑器。在本仓库运行对应平台的脚本即可开始训练。
-
-```sh
-./train.sh
-```
-
-```cmd
-train.cmd
-```
-
-脚本优先使用 uv，按 `uv.lock` 准备 Python 3.12 和依赖，再构建游戏、导入资源并启动训练。没有安装 uv 时，脚本用本机 Python 3.12 创建虚拟环境，通过 pip 安装依赖。默认输出到 `runs/pilot/`。
-
-不带训练参数时，脚本先打开选择面板。方向键换行和换选项，回车开始，Esc 取消。没有终端时改为输入「行号 选项号」。
-
-面板可以选择训练或只评估、每组场数、PPO 轮数，以及留出评估时的电脑数量。训练采样仍是四组对局，不随评估人数改变。留出配对数仍是脚本传入的 `--pairs 48`。
-
-运行目录里如果有尚未达到设定轮数的 `iter-*/resume.pt`，开始前会询问接着训练还是重新开始。写了 `--iterations`、`--matches`、`--players`、`--pairs` 或 `--pairs-per-job` 时也会先询问，但不再打开选择面板。`--resume`、`--eval-only`、`--init` 和 `--demo` 直接按命令运行。`--run`、`--game`、`--godot`、`--seed`、`--workers` 和 `--timeout` 仍会打开面板。
-
-脚本会寻找同级的 `Tank-Trouble`，也支持训练仓库在 `Documents/Research/`、游戏在 `Documents/Development/` 的布局。其他位置可直接传 `--game` 和 `--godot`，也可以设置环境变量 `GAME` 和 `GODOT`。例如：
-
-```cmd
-train.cmd --game "D:\Games\Tank-Trouble" --godot "D:\Godot\Godot_mono_console.exe" --run runs/next
-```
-
-直接用 uv 启动同样的训练可执行 `uv run --locked python train.py --prepare-game --pairs 48`。这条命令不打开面板；要打开面板可加上 `--choose`。下列示例中的训练参数也可以传给两个脚本。
-
-1. 四组各 64 场示范覆盖三种地图尺寸、道具开关、不同难度和人数。示范车手演示走迷宫、倒车避弹、驶向道具和开火。网络先用这些动作做监督学习。
-2. 用网络开车，记录它实际开到的位置，让示范车手给这些局面标注动作，再训练一次。训练器保留这个模型作为第一个候选。
-3. 每轮 PPO 用当前策略采样按键，对阵规则电脑和历史模型。每回合胜、负、平的奖励分别为 +1、−1、0。用 GAE 估计优势，以裁剪策略更新和价值损失训练网络。
-4. 在独立的选模种子上打先到五分的比赛，以经典和道具两种模式中较低的胜率选择模型。最后在另一组留出种子上交换座位复测。可导入游戏的是当次写入 `models/` 的 `driver.onnx`，每轮候选保存在对应的 `iter-*/driver.onnx`。
-
-训练时终端按阶段刷新进度，包括准备游戏、四组对局、模仿、策略更新、选模和留出评估。每一组对局的计数来自游戏写下的 `Output.progress`，内容是已完成场数和总场数。评估的完整统计仍写在对应目录的 `summary.json`。游戏侧还没有这行输出时，该组进度会在进程结束时一次跳满；带 `--prepare-game` 重新编译后，进度会随每一场前进。
-
-中断后，在相同的运行目录恢复训练，例如 `./train.sh --run runs/pilot --resume runs/pilot/iter-003/resume.pt`。单独评估使用 `./train.sh --run runs/eval --eval-only models/2026-12-07_14-13-24/driver.onnx`，把路径换成运行目录 `published` 文件里记录的那一次。Windows 将 `./train.sh` 换成 `train.cmd`。可增加 `--players 3` 或 `--players 4` 对阵多台困难电脑。双人评估交换两个出生位置。加 `--hide-items` 会在模型输入里遮去地面道具，场内仍按原规则生成和拾取道具。
-
-## 自定义 ONNX
-
-使用单文件 CPU ONNX，建议采用本项目导出的 opset 17，最大 16 MiB。输入名 `board`，float32 形状为 `[1,699]`；输出名 `actions`，float32 形状为 `[1,18]`。批次维也可声明为动态。自定义 metadata 的 `contract` 设为 `tank-trouble.board699.actions18`，可选的 `name` 会显示在开局页。
-
-| 输入区间（左闭右开） | 内容 |
-| --- | --- |
-| 0–40 | 自身速度、冷却、在场弹数、时间、持有道具，最近对手和道具的方位、可见性与路径，来弹、激光预览和移动空间 |
-| 40–70 | 最多三辆对手车，每辆十项 |
-| 70–190 | 最多二十颗场上炮弹，每颗六项 |
-| 190–204 | 最多两件地面道具，每件七项 |
-| 204–699 | 五层 9×11 迷宫，依次编码有效格和右、下、左、上出口 |
-
-精确的顺序、方向、归一化与填充值由游戏 `src/policy/BoardObservation.cs` 定义。训练和正式游戏调用同一个编码器。游戏每四个物理帧取最大分数动作，油门和转向维持四帧，发射只在第一帧按下。动作编号为 `((油门 + 1) * 3 + 转向 + 1) * 2 + 发射`。油门依次为后退、松开、前进；转向依次为左、不转、右；发射取 0 或 1。拾取靠碰撞，散射和激光用同一个发射键，护盾和加速按游戏规则生效。
-
-训练器可在单机离线比赛，部署游戏只需要 ONNX 文件。以当前选中的权重开始新一轮 PPO，可用 `./train.sh --run runs/next --init runs/pilot/best.pt --seed 1103`。
-
-留出评估结束后，选中的车手写入 `models/<完成时间>/driver.onnx`。目录名形如 `2026-12-07_14-13-24`，时、分、秒都分开写。同一秒内再次完成会加 `_2`。同目录的 `summary.json` 是这次留出评估的结果。运行目录里的 `published` 记录这次编号。写入时先放在临时目录，核对合约和输出形状后再换入。已有的发布目录不会被覆盖。Git 忽略 `models/`。开局页显示的名称就是这个时间编号。
+- [train.py](train.py) 统一入口、训练顺序和评估。[curriculum.py](curriculum.py) 管理游戏副本、场景和采样。
+- [learning.py](learning.py) 实现模仿和 PPO。[tactics.py](tactics.py) 定义共享网络。
+- [bank_shots.py](bank_shots.py) 和 [self_return.py](self_return.py) 实现动作评分。[policy.py](policy.py) 定义记录格式、导出和 ONNX 检查。
+- [godot/](godot/) 存放训练副本专用的场景和规则示范逻辑。

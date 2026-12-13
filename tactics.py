@@ -71,16 +71,3 @@ class TacticalDriver(nn.Module):
 
     def forward(self, board):
         return self.logits(self.features(board))
-
-
-class CombinedDriver(nn.Module):
-    def __init__(self, combat, items):
-        super().__init__()
-        self.combat = combat
-        self.items = items
-
-    def forward(self, board):
-        nearby = (board[:, 20:21] < .18) & (board[:, 26:29].sum(1, keepdim=True) > 0)
-        holding = board[:, 5:8].sum(1, keepdim=True) > 0
-        return torch.where(nearby | holding, self.items(board), self.combat(board))
-

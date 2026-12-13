@@ -3,16 +3,21 @@ import math
 
 import torch
 
-from guard_finetune import BankDuel
+from bank_shots import BankShots
 
 
-class ReturnDriver(BankDuel):
+class ReturnDriver(BankShots):
     trajectory_segments=4
     near_self_limit=430
 
-    def __init__(self, model, strength=1.7, dodge_strength=7.):
+    def __init__(self, model, strength=1.7, dodge_strength=9.):
         super().__init__(model,strength)
         self.dodge_strength=dodge_strength
+        # Freeze C0 float32 trig constants across CPU math libraries.
+        self.sin_offsets = torch.tensor([[-.052335959, 0., .052335959, -.20791170, .20791170,
+                                          -.40673664, .40673664, -.58778524, .58778524, -.74314487, .74314487]])
+        self.cos_offsets = torch.tensor([[.99862957, 1., .99862957, .97814763, .97814763,
+                                          .91354549, .91354549, .80901694, .80901694, .66913056, .66913056]])
         self.register_buffer("times",torch.arange(1,17,dtype=torch.float32).reshape(1,1,-1)*.05,persistent=False)
         self.register_buffer("gear",torch.tensor([-1.,0.,1.]).repeat_interleave(3).reshape(1,9,1),persistent=False)
         self.register_buffer("turn",torch.tensor([-1.,0.,1.]).repeat(3).reshape(1,9,1),persistent=False)

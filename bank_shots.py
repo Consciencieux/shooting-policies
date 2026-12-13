@@ -117,3 +117,14 @@ class BankShots(nn.Module):
 
     def forward(self, board):
         return self.model(board)+self.adjustment(board)
+
+    # PPO must use the same adjusted distribution as the exported sampler.
+    def features(self, board):
+        return torch.cat((self.model.features(board), self.adjustment(board)), dim=1)
+
+    def logits(self, features):
+        hidden, scores = features.split((self.model.actor.in_features, self.model.actor.out_features), dim=1)
+        return self.model.logits(hidden) + scores
+
+    def value(self, features):
+        return self.model.value(features[:, :self.model.actor.in_features])
