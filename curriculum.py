@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import warnings
 
 import numpy as np
@@ -52,7 +53,9 @@ def prepare_game(godot, source, staged, logs, *, training):
     for name, cmd in (("build", ["dotnet", "build", "TankGame.csproj", "--disable-build-servers", "-p:NuGetAudit=false"]),
                       ("import", [godot, "--headless", "--editor", "--import"])):
         with (logs / f"{name}.log").open("w") as log:
-            subprocess.run(cmd, cwd=staged, stdout=log, stderr=subprocess.STDOUT, check=True)
+            proc = subprocess.run(cmd, cwd=staged, stdout=log, stderr=subprocess.STDOUT)
+            if proc.returncode:
+                raise RuntimeError(f"{name} 失败，请查看 {log.name}")
 
 
 def rollout(args, dest, scenario, mode, seed, count, model=None, pairs=False):
@@ -102,11 +105,14 @@ def sample(args, folder, scenarios, mode, seed, count, model=None):
         output = folder / scenario.name
         rows = rollout(args, output, scenario, mode, seed+index*count, count, model)
         wins = sum(r["result"] == 1 for r in rows)
-        print(f"{folder.name}/{scenario.name}: {wins}/{count} wins", flush=True)
-        return output.with_suffix(".bin")
+        return output.with_suffix(".bin"), wins
 
     with ThreadPoolExecutor(args.workers) as pool:
-        files = list(pool.map(task, enumerate(scenarios)))
+        files = []
+        for file, wins in pool.map(task, enumerate(scenarios)):
+            files.append(file)
+            print(f"  {folder.name}  {len(files)}/{len(scenarios)}  {file.stem}  {wins}/{count} 胜",
+                  file=sys.stderr, flush=True)
     return tensors([np.fromfile(file, dtype=RECORD) for file in files])
 
 
@@ -145,7 +151,7 @@ def burst_comparisons(args, folder):
         report[scenario.name]={choice: {"better": betters[i], **stats(trial_run[0])}
                                for i,(choice,trial_run) in enumerate(zip(choices,(a,b)))}
     (folder/"summary.json").write_text(json.dumps(report,indent=2))
-    print(f"Scatter comparisons: {len(opening_samples)} labels", flush=True)
+    print(f"  散射对照 · {len(opening_samples)} 组有效样本", file=sys.stderr, flush=True)
     return tensors(opening_samples) if opening_samples else None
 
 

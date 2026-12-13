@@ -1,3 +1,5 @@
+import sys
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -17,14 +19,16 @@ def imitate(model, data, epochs):
         for index in torch.randperm(len(board)).split(512):
             output = model(board[index])
             loss = F.cross_entropy(output, action[index].long(), weight=weights)
+            if not torch.isfinite(loss):
+                raise FloatingPointError("模仿损失非有限，已停止更新")
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
         if (epoch+1) % 4 == 0 or epoch+1 == epochs:
-            print(f"  imitation {epoch+1}/{epochs}: {len(board)} actions, loss={loss.item():.3f}", flush=True)
+            print(f"  模仿 {epoch+1}/{epochs} · {len(board)} 条样本 · 损失 {loss.item():.3f}", file=sys.stderr, flush=True)
 
 
-def ppo(model, optimizer, data):
+def ppo(model, optimizer, data, target_kl=None):
     model.train()
     x, a, reward, end = data
     with torch.no_grad():
@@ -40,15 +44,31 @@ def ppo(model, optimizer, data):
             advantages[i], next_v = acc, values[i]
         adv = torch.from_numpy(advantages)
         returns = adv+value
-        adv = (adv-adv.mean())/(adv.std()+1e-6)
+        adv = (adv-adv.mean())/(adv.std(unbiased=len(adv) > 1)+1e-6)
+    metrics = []
     for _ in range(3):
+        kl_sum = entropy_sum = clipped = 0.
         for ix in torch.randperm(len(x)).split(256):
             h = model.features(x[ix])
             dist = torch.distributions.Categorical(logits=model.logits(h))
-            ratio = (dist.log_prob(a[ix])-old[ix]).exp()
+            log_ratio = dist.log_prob(a[ix])-old[ix]
+            ratio = log_ratio.exp()
+            entropy = dist.entropy()
+            with torch.no_grad():
+                kl_sum += (ratio - 1 - log_ratio).sum().item()
+                entropy_sum += entropy.sum().item()
+                clipped += ((ratio - 1).abs() > .2).sum().item()
             policy = -torch.minimum(ratio*adv[ix], ratio.clamp(.8,1.2)*adv[ix]).mean()
-            loss = policy + .5*F.mse_loss(model.value(h).ravel(), returns[ix]) - .004*dist.entropy().mean()
+            loss = policy + .5*F.mse_loss(model.value(h).ravel(), returns[ix]) - .004*entropy.mean()
+            if not torch.isfinite(loss):
+                raise FloatingPointError("PPO 损失非有限，已停止更新")
             optimizer.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), .5)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), .5, error_if_nonfinite=True)
             optimizer.step()
+
+        metrics.append(dict(decisions=len(x), kl=kl_sum/len(x), entropy=entropy_sum/len(x),
+                            clip_fraction=clipped/len(x)))
+        if target_kl is not None and metrics[-1]["kl"] > target_kl:
+            break
+    return metrics
