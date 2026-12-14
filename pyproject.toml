@@ -1,6 +1,6 @@
 [project]
 name = "shooting-policies"
-version = "0.1.0"
+version = "0.3.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "torch==2.15.0",
@@ -21,3 +21,10 @@ explicit = true
 name = "pypi"
 url = "https://pypi.org/simple"
 default = true
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+venvPath = "."
+venv = ".venv"
+exclude = ["runs/**"]
