@@ -4,5 +4,9 @@
     },
     "files.watcherExclude": {
         "**/runs/**/*.{csproj,sln,slnx,slnf}": true
-    }
+    },
+    "python.analysis.exclude": [
+        "**/runs/**",
+        "**/.venv/**"
+    ]
 }

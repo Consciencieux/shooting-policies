@@ -14,7 +14,8 @@ internal sealed class Coach(MatchController match, Tank self)
     {
         float cos = board[10], sin = board[11];
         int turn = Mathf.Abs(sin) > .055f || cos < 0 ? (sin >= 0 ? 1 : -1) : 0;
-        return Command(0, turn, cos > .995f && board[13] > .5f && board[1] < .13f && board[2] < 1);
+        float alignment = board[2] >= .59f ? .998f : .995f;
+        return Command(0, turn, cos > alignment && board[13] > .5f && board[1] < .13f && board[2] < 1);
     }
 
     private void Trace(Vector2 start, Vector2 direction, float length, List<Flight> output)

@@ -134,8 +134,13 @@ public partial class CurriculumRollouts : Node
                 enemy.Rotation = (-facing).Angle();
                 if (job.Drill == "dodge")
                 {
-                    match.AddPracticeShot(enemy, enemy.Position - facing * rules.Muzzle, -facing);
-                    if (number % 3 == 0 && match.ClearLine(center, center + side * 152, rules.ShotRadius))
+                    // One incoming shot, sometimes with a crossing shot or a spread.
+                    var origin = enemy.Position - facing * rules.Muzzle;
+                    match.AddPracticeShot(enemy, origin, -facing);
+                    if (job.Trial != "single" && number % 3 == 1)
+                        foreach (float angle in new[] { -.5f, .5f })
+                            match.AddPracticeShot(enemy, origin, (-facing).Rotated(angle));
+                    if (job.Trial != "single" && number % 3 == 0 && match.ClearLine(center, center + side * 152, rules.ShotRadius))
                         match.AddPracticeShot(enemy, center + side * 152, -side);
                     startTick = playingTicks;
                 }
@@ -185,8 +190,15 @@ public partial class CurriculumRollouts : Node
             }
         }
         int label = job.Mode == "dagger" ? coach.Choose(board, job.Items) : action;
+        int executed = job.Mode == "dagger" && random.NextDouble() < .18 ? label : action;
+        if (job.Drill == "dodge")
+        {
+            // Disable the actuator, but retain the sampled action for PPO's likelihood.
+            executed &= ~1;
+            if (job.Mode != "ppo") label &= ~1;
+        }
         if (samples != null) trajectory.Add(((float[])board.Clone(), label));
-        return job.Mode == "dagger" && random.NextDouble() < .18 ? label : action;
+        return executed;
     }
 
     private void OnHit(Tank target, Projectile shot)
@@ -216,6 +228,12 @@ public partial class CurriculumRollouts : Node
             int winner = match.State.Winner;
             int reward = winner < 0 ? 0 : winner == seat ? 1 : -1;
             if (reward > 0) wins++; else if (reward < 0) losses++; else draws++;
+            if (job.Drill == "dodge")
+            {
+                if (startTick < 0) throw new InvalidOperationException("Missing dodge setup");
+                if (!self.Visible) drillPassed = 0;
+                reward = drillPassed > 0 ? 1 : -1;
+            }
             if (samples != null)
                 for (int i = 0; i < trajectory.Count; i++)
                 {
